@@ -1,0 +1,51 @@
+diff --git a/chess_engine_nnue512.cpp b/chess_engine_nnue512.cpp
+--- a/chess_engine_nnue512.cpp
++++ b/chess_engine_nnue512.cpp
+@@ -1405,6 +1405,8 @@ int curRootDepth = 0;                   // bounds double extensions
+ std::atomic<long long> searchStartTimeMs{0};
+ vector<uint64_t> positionHistory;
++uint64_t nodeLimit = 0;                 // UCI go nodes limit; zero means unlimited
++int nextDepthLimit = MAX_SEARCH_DEPTH;  // UCI go depth limit for the next search
+@@ -1430,6 +1432,14 @@ int quiescence(Board& b, int alpha, int beta, int ply){
+     if (stopFlag) return 0;
+     if (ply >= MAXPLY-1) return evaluate(b);
++    // Draw claims apply in the capture search too. Without these checks, a qsearch
++    // can evaluate a repeated/100-halfmove position as if play continued.
++    if (b.halfmoveClock >= 100 || isRepetition(b)) return 0;
++    // `go nodes` is checked here as well as in negamax, since qsearch can dominate
++    // the node count in tactical positions.
++    if (nodeLimit && nodeCount >= nodeLimit) { stopFlag = true; return 0; }
+     nodeCount++;
+@@ -1495,6 +1505,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
+     if (stopFlag) return 0;
+     if (ply >= MAXPLY-1) return evaluate(b);
++    if (nodeLimit && nodeCount >= nodeLimit) { stopFlag = true; return 0; }
+     if ((nodeCount & 2047)==0) checkTime();
+@@ -2080,7 +2091,7 @@ Move searchRoot(Board& board, long long timeMs, SearchStats& stats){
+-    for (int depth=1; depth<=searchMaxDepth; depth++){
++    const int depthLimit = std::max(1, std::min(searchMaxDepth, nextDepthLimit));
++    nextDepthLimit = MAX_SEARCH_DEPTH;
++    for (int depth=1; depth<=depthLimit; depth++){
+@@ -2445,12 +2456,15 @@ void uciLoop(string pending = "") {
+         } else if (token == "go") {
+             long long wtime = 0, btime = 0, winc = 0, binc = 0, movetime = 0, movestogo = 0;
++            long long requestedNodes = 0;
++            int requestedDepth = MAX_SEARCH_DEPTH;
+             bool isPonder = false;
+             bool isInfinite = false;
+             string param;
+             while (ss >> param) {
+                 if (param == "wtime") ss >> wtime;
+                 else if (param == "btime") ss >> btime;
+                 else if (param == "winc") ss >> winc;
+                 else if (param == "binc") ss >> binc;
+                 else if (param == "movetime") ss >> movetime;
+                 else if (param == "movestogo") ss >> movestogo;
++                else if (param == "depth") ss >> requestedDepth;
++                else if (param == "nodes") ss >> requestedNodes;
+                 else if (param == "ponder") isPonder = true;
+                 else if (param == "infinite") isInfinite = true;
+             }
++            nextDepthLimit = std::max(1, std::min(requestedDepth, MAX_SEARCH_DEPTH));
++            nodeLimit = requestedNodes > 0 ? (uint64_t)requestedNodes : 0;
+*** End Patch
