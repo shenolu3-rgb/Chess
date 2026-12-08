@@ -13,7 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def main():
     notebook = json.loads((ROOT / 'fine_tune_nnue512_v3.ipynb').read_text())
-    code = ''.join(notebook['cells'][2]['source'])
+    code = next(''.join(c['source']) for c in notebook['cells']
+                if ''.join(c['source']).startswith('# ===== 2. Tools:'))
     helper = code[code.index('def unpack_zstd_prefix('):code.index("if not os.path.exists(os.path.expanduser('~/.cargo/bin/cargo')):")]
     env = {'os': os, 'shutil': shutil, 'zstd': zstd}
     exec(helper, env)

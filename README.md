@@ -69,39 +69,46 @@ python3 tests/diagnose_position.py ./engine 13 /path/to/nnue_512_test.bin
 
 These are engine search scores, not independent reference evaluations.
 
-## Experimental NNUE v3: learned direct feature path
+## Experimental NNUE v3: Stockfish-teacher fine-tuning
 
-`fine_tune_nnue512_v3.ipynb` is a separate Colab experiment. It starts with your
-existing **full 512 checkpoint**, adds a zero-initialized, trainable linear path
-from the 768 input features to the output, and fine-tunes both paths. It does
-not blend in the classical evaluator. The original v2 network remains usable
-and is not overwritten. Zero initialization preserves the original float model
-before training, rather than adding a material score on top of material already
-learned by the network.
+`fine_tune_nnue512_v3.ipynb` starts from the user's trusted full 512
+checkpoint and adds a zero-initialized, trainable direct feature path. It mixes
+the original general training records with a separate loss for Stockfish-labelled
+positions. The exported engine uses **only NNUE**; Stockfish is not used for
+runtime evaluation. The original checkpoint, v2 network and previous v3 test
+artifacts are not overwritten.
 
-This is an experiment, **not a proven fix**. The learned path is not constrained
-to make a queen worth more than a rook, and the existing quiet-position data may
-not teach the desired behavior. The notebook deliberately does not generate
-piece-removal examples with approximate labels: such examples can be illegal
-or misleading. Independently labelled positions and held-out games are more
-reliable for assessing or improving a candidate. The notebook's own validation
-split can share games with its training data.
+This is a pilot, not a guaranteed fix or strength improvement. Stockfish's
+normalized centipawns may not be calibrated to the original Leela scores. The
+teacher source is generated self-play, not a representative sample of all chess;
+small teacher sets can be heavily oversampled. By default quiet descendants of
+the reported game are also teacher-labelled training positions, so that game is
+not an independent test. The position immediately after 43.Rxd8 can have a
+forcing capture and is not assumed to be a quiet training target. The notebook prints how often
+teacher positions are drawn and reports original-versus-candidate metrics on
+separate teacher validation and test games, including an imbalance/rook-endgame
+subset. Teacher games and identical NNUE input positions do not cross those
+teacher splits, but may overlap the original network's training or the general
+training corpus. The original general validation slice can also share games
+with general training. Teacher validation loss and static-versus-search score
+differences are not a substitute for independent positions and paired matches.
 
-### Run the experiment
+### Run the pilot
 
 1. Open `fine_tune_nnue512_v3.ipynb` in Google Colab and select a GPU.
-2. In the first settings cell, check `SOURCE_CHECKPOINT` points to your trusted
-   `ckpt_full_512_b8.pt`. PyTorch checkpoint loading uses pickle: never load an
-   untrusted checkpoint. The notebook writes its checkpoints and network to a
-   separate Drive folder, `nnue_work_512_v3`.
-3. Run all cells with `MODE = 'test'` first. Data must be downloaded and
-   converted; run time and improvement are not guaranteed. Resuming uses only
-   the separate v3 checkpoint; the source checkpoint's optimizer is not resumed.
-   Source/data hashes and settings must match for a resume. If conversion is
-   interrupted, follow the notebook's instructions to rebuild the experiment's
-   shard directory to avoid duplicated or partial records.
-4. Copy the resulting `nnue_512_v3_test.bin` and `nnue_v3_vectors_test.txt`
-   from Drive. Rebuild the updated engine. Test it before playing games:
+2. Verify `SOURCE_CHECKPOINT` points to your trusted `ckpt_full_512_b8.pt`.
+   PyTorch checkpoint loading uses pickle: never load an untrusted checkpoint.
+   New experiment artifacts go to `nnue_work_512_v3_teacher` on Drive.
+3. Leave `MODE = 'test'` and run the cells in order. The teacher cell runs
+   **before** the large general-data download. It installs python-chess if
+   necessary and downloads a pinned official Stockfish 17.1 Linux binary, or
+   uses the trusted executable specified by `STOCKFISH_PATH`. Stockfish
+   self-play and labels run on the CPU; GPU training is separate. The cell
+   benchmarks label search, prints game-by-game progress and an approximate
+   remaining time, and resumes completed games if interrupted. Search and
+   generation time are highly hardware-dependent.
+4. After export, rebuild the updated engine, then check the file and compare it
+   with the original. Copy the test binary and vectors from the new Drive folder:
 
 ```sh
 ./engine nnuetest /path/to/nnue_512_v3_test.bin /path/to/nnue_v3_vectors_test.txt
@@ -114,37 +121,42 @@ python3 tests/diagnose_position.py ./engine 13 /path/to/nnue_512_v3_test.bin
 
 `material_diagnostic.py` reports *both* static NNUE and fixed-depth search
 scores, from the side to move. Its artificial positions are probes, not
-independent chess truth or proof of playing strength. Also compare against the
-original using representative, independently labelled positions and paired
-matches. Only then consider a longer run by setting `MODE = 'full'`; outputs and
-checkpoints are separate for test and full modes. Full mode downloads substantial
-data. Neither this workflow nor the proposed two-hour duration has been verified
-on your Colab runtime.
+independent chess truth or proof of playing strength. Compare representative
+independently labelled positions and play paired matches before adopting a net.
+
+To assess the cost of a full run, set `MODE = 'full'` but leave
+`CONFIRM_FULL_TEACHER = False`, then run through the teacher cell. It prints a
+label-search benchmark and intentionally stops. The estimate excludes self-play,
+download, data conversion and GPU training; actual time can differ substantially.
+Set the confirmation to `True` only when ready. To benchmark without building
+data in either mode, set `TEACHER_BENCHMARK_ONLY = True`. Full mode starts from
+the original checkpoint, not the test-mode checkpoint, and downloads substantial
+training data. If the general-data conversion is interrupted, follow the
+notebook's instructions to rebuild **only** this experiment's shard directory
+before retrying; its converter appends to shards. Teacher data has separate
+per-game resume protection and settings/source identity checks.
 
 The updated engine accepts the original v2 layout and v3. V3 appends 768 signed
 little-endian int32 weights after the v2 payload, in units of 1/256 centipawns.
 Its side-to-move linear term is `(sum_us - sum_them) / 512`, truncated toward
 zero, and is added to the original quantized output. Both accumulators are
 incrementally updated and checked during move/unmove and lazy evaluation.
-Regression tests for the implementation:
+
+### Regression tests
 
 ```sh
 python3 tests/v3_regression.py ./engine
-# Requires NumPy: executes the notebook's export on synthetic weights.
+# Requires NumPy: executes the notebook export on synthetic weights.
 python3 tests/notebook_v3_smoke.py ./engine
-```
-
-The smoke test does not run Colab, download data, train a network, or measure
-its strength.
-
-A tiny CPU execution check of the actual notebook training and export cells is
-also available when PyTorch and NumPy are installed:
-
-```sh
+# Requires Python zstandard: tests prefix unpacking, including corruption.
+python3 tests/zstd_notebook_smoke.py
+# Requires python-chess and a trusted UCI-compatible Stockfish executable.
+python3 tests/teacher_pipeline_smoke.py /path/to/stockfish
+# Requires PyTorch, NumPy and python-chess; uses tiny synthetic general data.
 python3 tests/notebook_training_smoke.py ./engine
-# Optionally use your own trusted v2 checkpoint rather than synthetic weights:
-python3 tests/notebook_training_smoke.py ./engine /path/to/ckpt_full_512_b8.pt
+# Optionally test the user's trusted checkpoint and real local Stockfish labels.
+python3 tests/notebook_training_smoke.py ./engine /path/to/ckpt_full_512_b8.pt /path/to/stockfish
 ```
 
-It uses artificial data solely to check mechanics, not to produce a useful net;
-it does not exercise Colab's GPU or data download/conversion.
+The smoke tests check mechanics, not playing strength; they do not exercise
+Colab's GPU or the full dataset download/conversion.
