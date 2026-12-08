@@ -20,6 +20,9 @@
 #include <atomic>
 #include <thread>
 #include <mutex>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 #ifdef USE_SYZYGY
 #include "tbprobe.h"      // Fathom (https://github.com/jdart1/Fathom): tbprobe.c/.h, tbchess.c, tbconfig.h, stdendian.h
 #endif
@@ -71,8 +74,11 @@ struct Move {
 
 static const Move NO_MOVE = { -1, -1, (int8_t)EMPTY, (int8_t)EMPTY, (int8_t)EMPTY, (uint8_t)QUIET };
 
+// A pseudo-legal list can be larger than the legal-move maximum, especially
+// in positions with promoted pieces.
+constexpr int MAX_MOVES = 512;
 struct MoveList {
-    Move moves[256];
+    Move moves[MAX_MOVES];
     int count = 0;
 };
 
@@ -105,6 +111,7 @@ struct Undo {
     int castleRights;
     int epSquare;
     int halfmoveClock;
+    int fullmoveNumber;
     uint64_t hashBefore;
 };
 
@@ -212,6 +219,8 @@ uint64_t zKey[12][64];
 uint64_t zSide;
 uint64_t zCastle[16];
 uint64_t zEP[8];
+uint64_t zRule50[101];
+bool hasLegalEnPassant(const Board& b);
 
 void initZobrist(){
     mt19937_64 rng(0x9E3779B97F4A7C15ULL);
@@ -219,6 +228,7 @@ void initZobrist(){
     zSide=rng();
     for (int i=0;i<16;i++) zCastle[i]=rng();
     for (int i=0;i<8;i++) zEP[i]=rng();
+    for (auto &key : zRule50) key = rng();
 }
 
 uint64_t computeHash(const Board& b){
@@ -226,7 +236,7 @@ uint64_t computeHash(const Board& b){
     for (int sq=0; sq<64; sq++){ int pc=b.mailbox[sq]; if (pc!=EMPTY) h ^= zKey[pc][sq]; }
     if (b.side==BLACK) h ^= zSide;
     h ^= zCastle[b.castleRights];
-    if (b.epSquare!=-1) h ^= zEP[fileOf(b.epSquare)];
+    if (hasLegalEnPassant(b)) h ^= zEP[fileOf(b.epSquare)];
     return h;
 }
 
@@ -272,6 +282,26 @@ inline bool isSquareAttacked(const Board& b, int sq, int bySide){
 }
 inline bool isInCheck(const Board& b, int side){ return isSquareAttacked(b, kingSquare(b,side), 1-side); }
 
+// FIDE repetition identity includes en passant only when it is a legal move,
+// including the case where removing both pawns exposes the moving king.
+bool hasLegalEnPassant(const Board& b) {
+    int to = b.epSquare;
+    if (to < 0 || to >= 64 || b.mailbox[to] != EMPTY) return false;
+    int us = b.side, cap = to + (us == WHITE ? -8 : 8);
+    if (cap < 0 || cap >= 64 || b.mailbox[cap] != makePiece(1-us, PT_PAWN)) return false;
+    Bitboard candidates = PAWN_ATT[1-us][to] & b.pieceBB[makePiece(us, PT_PAWN)];
+    while (candidates) {
+        int from = pop_lsb(candidates);
+        Board tmp = b;
+        int pawn = makePiece(us, PT_PAWN), victim = makePiece(1-us, PT_PAWN);
+        tmp.pieceBB[pawn] ^= sqBB(from) | sqBB(to);
+        tmp.pieceBB[victim] &= ~sqBB(cap);
+        updateOccupancies(tmp);
+        if (!isSquareAttacked(tmp, kingSquare(tmp, us), 1-us)) return true;
+    }
+    return false;
+}
+
 // ============================================================================
 // NNUE (768 -> 512x2 -> 1 with output buckets, SCReLU)
 // File layout of nnue_512.bin (little-endian):
@@ -303,6 +333,7 @@ namespace NNUE {
 
     static Net* net = nullptr;
     static bool loaded = false;
+    static string loadedPath;
     static int buckets = 1;         // output buckets in the loaded file (1 or 8)
     static bool useNNUE = true;     // user switch (UCI option UseNNUE)
     static bool enabled = false;    // loaded && useNNUE : the only flag the hot paths look at
@@ -342,7 +373,7 @@ namespace NNUE {
         fclose(f);
         if (!ok) { delete n; err = "read error"; return false; }
         if (net) delete net;
-        net = n; buckets = nb; loaded = true;
+        net = n; buckets = nb; loaded = true; loadedPath = path;
         updateEnabled();
         return true;
     }
@@ -507,9 +538,21 @@ namespace NNUE {
         return true;
     }
 
-    // Quietly try the default file in the current directory at program start.
-    bool tryLoadDefault(string& msg) {
+    // Prefer a network shipped next to the executable. This prevents a GUI or
+    // replay script's working directory from silently selecting classical eval.
+    bool tryLoadDefault(string& msg, const string& argv0 = "") {
+        string executable = argv0;
+#if defined(__linux__)
+        char path[4096];
+        ssize_t n = readlink("/proc/self/exe", path, sizeof(path)-1);
+        if (n > 0) { path[n] = 0; executable = path; }
+#endif
+        size_t slash = executable.find_last_of("/\\");
         string err;
+        if (slash != string::npos) {
+            string candidate = executable.substr(0, slash+1) + "nnue_512.bin";
+            if (load(candidate, err)) { msg = "NNUE loaded from " + candidate; return true; }
+        }
         if (load("nnue_512.bin", err)) { msg = "NNUE loaded from nnue_512.bin"; return true; }
         msg = "NNUE not loaded (" + err + "); using classical evaluation";
         return false;
@@ -540,9 +583,10 @@ void makeMove(Board& b, const Move& m, Undo& u){
     u.castleRights = b.castleRights;
     u.epSquare = b.epSquare;
     u.halfmoveClock = b.halfmoveClock;
+    u.fullmoveNumber = b.fullmoveNumber;
 
     uint64_t h = b.hash;
-    if (b.epSquare != -1) h ^= zEP[fileOf(b.epSquare)];
+    if (hasLegalEnPassant(b)) h ^= zEP[fileOf(b.epSquare)];
 
     int capSq = m.to;
     if (m.flag == EP_CAPTURE) capSq = (us==WHITE) ? m.to-8 : m.to+8;
@@ -592,14 +636,13 @@ void makeMove(Board& b, const Move& m, Undo& u){
     int newEP = -1;
     if (m.flag==DOUBLE_PUSH) newEP = (us==WHITE) ? m.from+8 : m.from-8;
     b.epSquare = newEP;
-    if (newEP != -1) h ^= zEP[fileOf(newEP)];
-
     if (typeOf(m.piece)==PT_PAWN || m.captured!=EMPTY) b.halfmoveClock=0; else b.halfmoveClock++;
-
+    if (us == BLACK) b.fullmoveNumber++;
     b.side = 1-us;
     h ^= zSide;
-    b.hash = h;
     updateOccupancies(b);
+    if (hasLegalEnPassant(b)) h ^= zEP[fileOf(newEP)];
+    b.hash = h;
 }
 
 void unmakeMove(Board& b, const Move& m, const Undo& u){
@@ -625,6 +668,7 @@ void unmakeMove(Board& b, const Move& m, const Undo& u){
     b.castleRights = u.castleRights;
     b.epSquare = u.epSquare;
     b.halfmoveClock = u.halfmoveClock;
+    b.fullmoveNumber = u.fullmoveNumber;
     b.hash = u.hashBefore;
     if (NNUE::enabled) {
         if (b.nnPend.valid) b.nnPend.valid = false;               // the move was never applied: accumulators are still the old ones
@@ -637,7 +681,7 @@ void makeNullMove(Board& b, NullUndo& u){
     u.epSquare = b.epSquare;
     u.hash = b.hash;
     uint64_t h = b.hash;
-    if (b.epSquare != -1) h ^= zEP[fileOf(b.epSquare)];
+    if (hasLegalEnPassant(b)) h ^= zEP[fileOf(b.epSquare)];
     b.epSquare = -1;
     b.side = 1-b.side;
     h ^= zSide;
@@ -772,21 +816,32 @@ void generateMoves(Board& b, MoveList& list, bool capturesOnly){
 
     if (!capturesOnly) {
         if (us==WHITE) {
-            if ((b.castleRights & WK_SIDE) && b.mailbox[5]==EMPTY && b.mailbox[6]==EMPTY && b.mailbox[7]==WR &&
+            if ((b.castleRights & WK_SIDE) && b.mailbox[4]==WK && b.mailbox[5]==EMPTY && b.mailbox[6]==EMPTY && b.mailbox[7]==WR &&
                 !isSquareAttacked(b,4,BLACK) && !isSquareAttacked(b,5,BLACK) && !isSquareAttacked(b,6,BLACK))
                 add(4,6,WK,EMPTY,EMPTY,CASTLE_K);
-            if ((b.castleRights & WQ_SIDE) && b.mailbox[1]==EMPTY && b.mailbox[2]==EMPTY && b.mailbox[3]==EMPTY && b.mailbox[0]==WR &&
+            if ((b.castleRights & WQ_SIDE) && b.mailbox[4]==WK && b.mailbox[1]==EMPTY && b.mailbox[2]==EMPTY && b.mailbox[3]==EMPTY && b.mailbox[0]==WR &&
                 !isSquareAttacked(b,4,BLACK) && !isSquareAttacked(b,3,BLACK) && !isSquareAttacked(b,2,BLACK))
                 add(4,2,WK,EMPTY,EMPTY,CASTLE_Q);
         } else {
-            if ((b.castleRights & BK_SIDE) && b.mailbox[61]==EMPTY && b.mailbox[62]==EMPTY && b.mailbox[63]==BR &&
+            if ((b.castleRights & BK_SIDE) && b.mailbox[60]==BK && b.mailbox[61]==EMPTY && b.mailbox[62]==EMPTY && b.mailbox[63]==BR &&
                 !isSquareAttacked(b,60,WHITE) && !isSquareAttacked(b,61,WHITE) && !isSquareAttacked(b,62,WHITE))
                 add(60,62,BK,EMPTY,EMPTY,CASTLE_K);
-            if ((b.castleRights & BQ_SIDE) && b.mailbox[57]==EMPTY && b.mailbox[58]==EMPTY && b.mailbox[59]==EMPTY && b.mailbox[56]==BR &&
+            if ((b.castleRights & BQ_SIDE) && b.mailbox[60]==BK && b.mailbox[57]==EMPTY && b.mailbox[58]==EMPTY && b.mailbox[59]==EMPTY && b.mailbox[56]==BR &&
                 !isSquareAttacked(b,60,WHITE) && !isSquareAttacked(b,59,WHITE) && !isSquareAttacked(b,58,WHITE))
                 add(60,58,BK,EMPTY,EMPTY,CASTLE_Q);
         }
     }
+}
+
+bool hasLegalMove(Board& b) {
+    MoveList list; generateMoves(b, list, false);
+    for (int i=0; i<list.count; ++i) {
+        Undo u; makeMove(b, list.moves[i], u);
+        bool legal = !isSquareAttacked(b, kingSquare(b, 1-b.side), b.side);
+        unmakeMove(b, list.moves[i], u);
+        if (legal) return true;
+    }
+    return false;
 }
 
 void generateLegalMoves(Board& b, vector<Move>& out){
@@ -818,7 +873,12 @@ uint64_t perft(Board& b, int depth){
 bool insufficientMaterial(const Board& b){
     if (b.pieceBB[WP]||b.pieceBB[BP]||b.pieceBB[WR]||b.pieceBB[BR]||b.pieceBB[WQ]||b.pieceBB[BQ]) return false;
     int minorCount = popcount(b.pieceBB[WN])+popcount(b.pieceBB[WB])+popcount(b.pieceBB[BN])+popcount(b.pieceBB[BB]);
-    return minorCount<=1;
+    if (minorCount <= 1) return true;
+    // With bishops only, positions with all bishops on the same colour are dead.
+    if (b.pieceBB[WN] || b.pieceBB[BN]) return false;
+    Bitboard bishops = b.pieceBB[WB] | b.pieceBB[BB];
+    constexpr Bitboard dark = 0xAA55AA55AA55AA55ULL;
+    return !(bishops & dark) || !(bishops & ~dark);
 }
 
 // ============================================================================
@@ -1193,6 +1253,8 @@ const size_t TT_SIZE = 1ULL<<22;   // ~96 MB (was 1<<20): far fewer TT collision
 vector<TTEntry> TT(TT_SIZE);
 uint16_t searchAge = 0;
 
+// TT scores depend on the rule-50 clock, whereas repetition hashes must not.
+inline uint64_t ttKey(const Board& b) { return b.hash ^ zRule50[min(100, max(0, b.halfmoveClock))]; }
 inline TTEntry* probeTT(uint64_t key){ return &TT[key & (TT_SIZE-1)]; }
 // Start loading the child's TT entry into cache while the legality / check tests of the move still run.
 inline void prefetchTT(uint64_t key){ __builtin_prefetch(&TT[key & (TT_SIZE-1)]); }
@@ -1344,7 +1406,7 @@ bool seeGE(const Board& b, const Move& m, int threshold){
 }
 
 void orderMoves(const Board& b, MoveList& list, Move ttMove, Move counter, int16_t (*ch)[64], int ply, int16_t (*ch2)[64] = nullptr){
-    int scores[256];
+    int scores[MAX_MOVES];
     for (int i=0;i<list.count;i++){
         Move& m = list.moves[i];
         if (m == ttMove) scores[i]=2000000;
@@ -1395,6 +1457,12 @@ inline bool hasNonPawnMaterial(const Board& b, int side){
 }
 
 uint64_t nodeCount = 0;
+uint64_t nodeLimit = 0;
+size_t repetitionFloor = 0;
+size_t rootHistorySize = 0;
+vector<Move> rootSearchMoves;
+bool restrictRootMoves = false;
+bool bypassBook = false;
 std::atomic<bool> stopFlag{false};
 std::atomic<bool> ponderFlag{false};
 bool uciMode = false;
@@ -1417,26 +1485,47 @@ inline void checkTime(){
 bool isRepetition(const Board& b){
     int limit = b.halfmoveClock;
     int sz = (int)positionHistory.size();
-    for (int i=sz-2; i>=0 && i>=sz-1-limit; i--) {
-        if (positionHistory[i]==b.hash) return true;
+    int gameMatches = 0;
+    for (int i=sz-2; i >= (int)repetitionFloor && i>=sz-1-limit; i--) {
+        if (positionHistory[i] != b.hash) continue;
+        // A cycle wholly in the search tree can be cut at its first repeat.
+        // Positions from the actual game require two earlier occurrences.
+        if (rootHistorySize == 0 || i >= (int)rootHistorySize - 1) return true;
+        if (++gameMatches >= 2) return true;
     }
     return false;
 }
 
+// Even at the recursion limit, terminal positions must not become material scores.
+int maxPlyScore(Board& b, int ply) {
+    bool inCheck = isInCheck(b, b.side);
+    if (!hasLegalMove(b)) return inCheck ? -MATE_VALUE + ply : 0;
+    if (b.halfmoveClock >= 100 || isRepetition(b) || insufficientMaterial(b)) return 0;
+    return evaluate(b);
+}
+
 // Fifty-move-rule scaling of the static eval: the closer to the draw, the less a material/positional edge is worth.
 // Applied AFTER the TT lookup, so the cached eval stays independent of the halfmove clock.
-inline int scaleEval(int e, const Board& b){ return e * (200 - b.halfmoveClock) / 200; }
+inline int scaleEval(int e, const Board& b){ return e * (200 - min(100, max(0, b.halfmoveClock))) / 200; }
 
 int quiescence(Board& b, int alpha, int beta, int ply){
     if (stopFlag) return 0;
-    if (ply >= MAXPLY-1) return evaluate(b);
+    if (ply >= MAXPLY-1) return maxPlyScore(b, ply);
     nodeCount++;
-    if ((nodeCount & 4095)==0) checkTime();
+    if (nodeLimit && nodeCount >= nodeLimit) { stopFlag = true; return 0; }
+    if ((nodeCount & 2047)==0) checkTime();
+    if (stopFlag) return 0;
 
     bool inCheck = isInCheck(b, b.side);
+    if (b.halfmoveClock >= 100 || isRepetition(b) || insufficientMaterial(b)) {
+        if (inCheck && !hasLegalMove(b)) return -MATE_VALUE + ply;
+        return 0;
+    }
+    // Stand pat is illegal in stalemate, including when it would cause a cutoff.
+    if (!inCheck && !hasLegalMove(b)) return 0;
     int standPat = -INF_SCORE;
     
-    uint64_t key = b.hash;
+    uint64_t key = ttKey(b);
     TTEntry* tte = probeTT(key);
     if (tte->key == key && tte->depth >= 0) {
         int ttScore = scoreFromTT(tte->score, ply);
@@ -1445,6 +1534,7 @@ int quiescence(Board& b, int alpha, int beta, int ply){
         if (tte->flag == TT_BETA && ttScore >= beta) return beta;
     }
     
+    int origAlpha = alpha;
     int qEvalRaw = EVAL_NONE;
     if (!inCheck) {
         qEvalRaw = (tte->key == key && tte->eval != EVAL_NONE) ? (int)tte->eval : evaluate(b);
@@ -1453,7 +1543,6 @@ int quiescence(Board& b, int alpha, int beta, int ply){
         if (alpha < standPat) alpha = standPat;
     }
 
-    int origAlpha = alpha;
     MoveList list; 
     generateMoves(b, list, !inCheck);
     Move qTTMove = (tte->key == key) ? tte->best : NO_MOVE;   // best move found by the main search at this position
@@ -1469,12 +1558,14 @@ int quiescence(Board& b, int alpha, int beta, int ply){
             if (m.captured!=EMPTY && !seeGE(b, m, 0)) continue;
         }
         Undo u; makeMove(b,m,u);
-        prefetchTT(b.hash);
+        prefetchTT(ttKey(b));
         int mover = 1-b.side;
         if (isSquareAttacked(b, kingSquare(b,mover), b.side)) { unmakeMove(b,m,u); continue; }
         legalCount++;
         
+        positionHistory.push_back(b.hash);
         int score = -quiescence(b, -beta, -alpha, ply+1);
+        positionHistory.pop_back();
         unmakeMove(b,m,u);
         if (stopFlag) return 0;
         
@@ -1494,15 +1585,16 @@ int quiescence(Board& b, int alpha, int beta, int ply){
 
 int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, bool cutNode = false){
     if (stopFlag) return 0;
-    if (ply >= MAXPLY-1) return evaluate(b);
+    if (ply >= MAXPLY-1) return maxPlyScore(b, ply);
     if ((nodeCount & 2047)==0) checkTime();
-
-    if (ply>0) {
-        if (b.halfmoveClock>=100) return 0;
-        if (isRepetition(b)) return 0;
-    }
+    if (stopFlag) return 0;
 
     bool inCheck = isInCheck(b, b.side);
+    if (ply>0 && (b.halfmoveClock>=100 || isRepetition(b) || insufficientMaterial(b))) {
+        // Checkmate ends the game before a 50-move draw can be claimed.
+        if (inCheck && !hasLegalMove(b)) return -MATE_VALUE + ply;
+        return 0;
+    }
     if (inCheck) depth++;
     if (depth<=0) return quiescence(b, alpha, beta, ply);
 
@@ -1510,9 +1602,10 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     const bool hasExcluded = (excluded.from != -1);
 
     nodeCount++;
+    if (nodeLimit && nodeCount >= nodeLimit) { stopFlag = true; return 0; }
     bool pvNode = (beta-alpha) > 1;
 
-    uint64_t key = b.hash;
+    uint64_t key = ttKey(b);
     TTEntry* tte = probeTT(key);
     Move ttMove = NO_MOVE;
     bool ttHit = (tte->key==key);
@@ -1555,7 +1648,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
 
     // Use the TT score as a better evaluation estimate when its bound points the right way.
     int eval = staticEval;
-    if (!inCheck && tte->key==key) {
+    if (!inCheck && !hasExcluded && tte->key==key) {
         int ttS = scoreFromTT(tte->score, ply);
         if (abs(ttS) < MATE_THRESHOLD &&
             (tte->flag==TT_EXACT || (tte->flag==TT_BETA && ttS > eval) || (tte->flag==TT_ALPHA && ttS < eval)))
@@ -1567,9 +1660,9 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     bool improving = !inCheck && ply>=2 && evalStack[ply-2] != -INF_SCORE && staticEval > evalStack[ply-2];
 
     // Static Null Move Pruning / Reverse Futility Pruning
-    if (!inCheck && !pvNode && depth<=6 && ply>0 && abs(beta)<MATE_THRESHOLD) {
+    if (!inCheck && !pvNode && !hasExcluded && depth<=6 && ply>0 && abs(beta)<MATE_THRESHOLD) {
         int margin = 120 * (depth - (improving ? 1 : 0));
-        if (eval - margin >= beta) return eval - margin;
+        if (eval - margin >= beta) return hasLegalMove(b) ? eval - margin : 0;
     }
 
     // Razoring: far below alpha at low depth -> verify with a quiescence search and fail low if it agrees.
@@ -1584,19 +1677,22 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     // Skip the null move when the TT already says this node is (probably) below beta.
     bool ttSaysFailLow = (tte->key==key && tte->flag==TT_ALPHA && tte->depth >= depth-3 &&
                           scoreFromTT(tte->score, ply) < beta);
-    if (allowNull && !inCheck && !pvNode && depth>=3 && ply>0 && hasNonPawnMaterial(b,b.side) &&
+    if (allowNull && !inCheck && !pvNode && !hasExcluded && depth>=3 && ply>0 && hasNonPawnMaterial(b,b.side) &&
         eval>=beta && !ttSaysFailLow) {
         NullUndo u; makeNullMove(b,u);
         moveStack[ply] = NO_MOVE;
         positionHistory.push_back(b.hash);
+        size_t oldFloor = repetitionFloor;
+        repetitionFloor = positionHistory.size() - 1; // a null move is not a legal game move
         int R = 3 + depth/6 + min(2, (eval - beta)/200);   // reduce more when far above beta
         int nd = depth-1-R; if (nd<0) nd=0;
         int score = -negamax(b, nd, -beta, -beta+1, ply+1, false, !cutNode);
+        repetitionFloor = oldFloor;
         positionHistory.pop_back();
         unmakeNullMove(b,u);
         if (stopFlag) return 0;
         if (score >= MATE_THRESHOLD) score = beta; // Don't return unproven mate scores from NMP
-        if (score >= beta) return beta;
+        if (score >= beta) return hasLegalMove(b) ? beta : 0;
     }
 
     // ProbCut: if a good capture still beats beta by a margin in a shallow search, the node will almost surely fail high.
@@ -1612,7 +1708,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
                 if (!seeGE(b, m, probCutBeta - staticEval)) continue;
                 Undo& pu = pcUndo[ply];
                 makeMove(b, m, pu);
-                prefetchTT(b.hash);
+                prefetchTT(ttKey(b));
                 int mover = 1-b.side;
                 if (isSquareAttacked(b, kingSquare(b,mover), b.side)) { unmakeMove(b, m, pu); continue; }
                 positionHistory.push_back(b.hash);
@@ -1660,6 +1756,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
 
     for (int idx=0; idx<list.count; idx++){
         Move m = list.moves[idx];
+        if (ply == 0 && restrictRootMoves && find(rootSearchMoves.begin(), rootSearchMoves.end(), m) == rootSearchMoves.end()) continue;
         if (hasExcluded && m == excluded) continue;
         bool isQuiet = (m.captured==EMPTY && m.flag!=PROMOTION && m.flag!=PROMO_CAPTURE);
 
@@ -1704,7 +1801,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         bool badCapture = (m.captured != EMPTY && m.flag != PROMOTION && m.flag != PROMO_CAPTURE && depth >= 3 && legalCount > 0 && !seeGE(b, m, 0));
 
         Undo u; makeMove(b, m, u);
-        prefetchTT(b.hash);
+        prefetchTT(ttKey(b));
         int mover = 1-b.side;
         if (isSquareAttacked(b, kingSquare(b,mover), b.side)) { unmakeMove(b,m,u); continue; }
         legalCount++;
@@ -1818,7 +1915,9 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         if (e < -CORR_MAX) e = -CORR_MAX;
         corrHist[b.side][corrIdx] = (int16_t)e;
     }
-    storeTT(key, depth, scoreToTT(bestScore,ply), flag, bestMove, inCheck ? EVAL_NONE : evalRaw);
+    // A search over only selected root moves is not a valid bound for the full position.
+    if (!(ply == 0 && restrictRootMoves))
+        storeTT(key, depth, scoreToTT(bestScore,ply), flag, bestMove, inCheck ? EVAL_NONE : evalRaw);
 
     return bestScore;
 }
@@ -2025,6 +2124,8 @@ Move searchRoot(Board& board, long long timeMs, SearchStats& stats){
     const bool softScaling = nextSoftScaling;
     nextHardLimitMs = 0; nextSoftScaling = false;
     curRootDepth = 0;
+    repetitionFloor = 0;
+    rootHistorySize = positionHistory.size();
     
     for (int p=0;p<MAXPLY;p++){ killers[p][0]=NO_MOVE; killers[p][1]=NO_MOVE; }
     for (int p=0;p<MAXPLY+4;p++) { moveStack[p]=NO_MOVE; excludedMove[p]=NO_MOVE; }
@@ -2034,14 +2135,15 @@ Move searchRoot(Board& board, long long timeMs, SearchStats& stats){
     {
         vector<Move> rootMoves;
         generateLegalMoves(board, rootMoves);
+        if (restrictRootMoves) {
+            rootMoves.erase(remove_if(rootMoves.begin(), rootMoves.end(), [](const Move& m) {
+                return find(rootSearchMoves.begin(), rootSearchMoves.end(), m) == rootSearchMoves.end();
+            }), rootMoves.end());
+        }
         if (rootMoves.empty()) {
             stats = SearchStats();
             stats.score = isInCheck(board, board.side) ? -MATE_VALUE : 0;
             return NO_MOVE;
-        }
-        if (rootMoves.size() == 1) {
-            stats = SearchStats();
-            return rootMoves[0];
         }
 #ifdef USE_SYZYGY
         // Root tablebase probe: in a won position play the DTZ-optimal move (makes progress, respects the
@@ -2087,22 +2189,19 @@ Move searchRoot(Board& board, long long timeMs, SearchStats& stats){
         } else {
             int window = 30;
             int alpha = prevScore-window, beta = prevScore+window;
-            int failHighs = 0;
             while (true) {
-                // After a fail-high the best move is usually already right: re-search a little shallower (never below depth 1)
-                int searchDepth = max(1, depth - min(failHighs, 3));
-                score = negamax(board, searchDepth, alpha, beta, 0, true);
+                // A completed iteration must actually search the advertised depth.
+                rootBestValid = false;
+                score = negamax(board, depth, alpha, beta, 0, true);
                 if (stopFlag) break;
-                if (score <= alpha) { alpha = max(-INF_SCORE, alpha - window); window *= 2; failHighs = 0; }
-                else if (score >= beta) { beta = min(INF_SCORE, beta + window); window *= 2; failHighs++; }
+                if (score <= alpha) { alpha = max(-INF_SCORE, alpha - window); window = min(INF_SCORE, window * 2); }
+                else if (score >= beta) { beta = min(INF_SCORE, beta + window); window = min(INF_SCORE, window * 2); }
                 else break;
             }
         }
         
         if (stopFlag) {
-            // Interrupted iteration: the previous best move is searched first, so any root move that
-            // replaced it was already searched to completion and is at least as good. Use it.
-            if (rootBestValid && rootBestMove.from != -1) globalBestMove = rootBestMove;
+            // A partial aspiration search can have only bounds. Keep the last completed iteration.
             break;
         }
         
@@ -2110,11 +2209,9 @@ Move searchRoot(Board& board, long long timeMs, SearchStats& stats){
         prevScore = score;
         depthReached = depth;
         
-        // Retrieve the best move of this iteration from the Transposition Table
-        TTEntry* tte = probeTT(board.hash);
-        if (tte->key == board.hash && tte->best.from != -1) {
-            globalBestMove = tte->best;
-        }
+        // The TT may contain an older/deeper bound or a colliding entry; use the
+        // move from this completed root search, not whatever happens to be in it.
+        if (rootBestValid) globalBestMove = rootBestMove;
 
         auto now = chrono::steady_clock::now();
         long long elapsed = chrono::duration_cast<chrono::milliseconds>(now.time_since_epoch()).count() - searchStartTimeMs.load();
@@ -2159,6 +2256,7 @@ Move searchRoot(Board& board, long long timeMs, SearchStats& stats){
     if (globalBestMove.from < 0) {
         MoveList ml; generateMoves(board, ml, false);
         for (int i=0;i<ml.count;i++){
+            if (restrictRootMoves && find(rootSearchMoves.begin(), rootSearchMoves.end(), ml.moves[i]) == rootSearchMoves.end()) continue;
             Undo u; makeMove(board, ml.moves[i], u);
             int mover = 1-board.side;
             bool ok = !isSquareAttacked(board, kingSquare(board,mover), board.side);
@@ -2205,7 +2303,8 @@ void printBoard(const Board& b){
 }
 
 bool parseUserMove(Board& b, const vector<Move>& legal, const string& input, Move& out){
-    if (input.size()<4) return false;
+    if (input.size()!=4 && input.size()!=5) return false;
+    (void)b;
     for (char c : input) if (c<' ') return false;
     if (input[0]<'a'||input[0]>'h') return false;
     if (input[2]<'a'||input[2]>'h') return false;
@@ -2231,77 +2330,73 @@ bool parseUserMove(Board& b, const vector<Move>& legal, const string& input, Mov
 // ============================================================================
 // UCI and Main
 // ============================================================================
-void parseFen(Board& b, const string& fen) {
-    for (int i = 0; i < 12; i++) b.pieceBB[i] = 0;
-    for (int i = 0; i < 64; i++) b.mailbox[i] = EMPTY;
-
-    int sq = 56; // a8
-    size_t i = 0;
-    while (i < fen.length() && fen[i] != ' ') {
-        char c = fen[i++];
-        if (c >= '1' && c <= '8') {
-            sq += (c - '0');
-        } else if (c == '/') {
-            sq -= 16;
-        } else {
-            int pc = EMPTY;
-            switch (c) {
-                case 'P': pc = WP; break; case 'N': pc = WN; break; case 'B': pc = WB; break; case 'R': pc = WR; break; case 'Q': pc = WQ; break; case 'K': pc = WK; break;
-                case 'p': pc = BP; break; case 'n': pc = BN; break; case 'b': pc = BB; break; case 'r': pc = BR; break; case 'q': pc = BQ; break; case 'k': pc = BK; break;
-            }
-            if (pc != EMPTY) {
-                b.pieceBB[pc] |= sqBB(sq);
-                b.mailbox[sq] = pc;
-                sq++;
-            }
-        }
+bool parseFen(Board& b, const string& fen) {
+    istringstream input(fen);
+    string placement, turn, castle, ep, half, full, extra;
+    if (!(input >> placement >> turn >> castle >> ep)) return false;
+    Board tmp{};
+    fill(begin(tmp.mailbox), end(tmp.mailbox), EMPTY);
+    int rank = 7, file = 0;
+    const string pieces = "PNBRQKpnbrqk";
+    for (char c : placement) {
+        if (c == '/') { if (file != 8 || rank == 0) return false; --rank; file = 0; continue; }
+        if (c >= '1' && c <= '8') { file += c - '0'; if (file > 8) return false; continue; }
+        size_t pc = pieces.find(c);
+        if (pc == string::npos || file >= 8) return false;
+        int sq = rank * 8 + file++;
+        tmp.mailbox[sq] = (int)pc;
+        tmp.pieceBB[pc] |= sqBB(sq);
     }
-
-    b.side = WHITE;
-    if (i < fen.length() && fen[++i] == 'b') b.side = BLACK;
-
-    b.castleRights = 0;
-    i += 2;
-    if (i < fen.length() && fen[i] != '-') {
-        while (i < fen.length() && fen[i] != ' ') {
-            if (fen[i] == 'K') b.castleRights |= WK_SIDE;
-            if (fen[i] == 'Q') b.castleRights |= WQ_SIDE;
-            if (fen[i] == 'k') b.castleRights |= BK_SIDE;
-            if (fen[i] == 'q') b.castleRights |= BQ_SIDE;
-            i++;
-        }
-    } else {
-        if (i < fen.length()) i++;
+    if (rank != 0 || file != 8 || (turn != "w" && turn != "b")) return false;
+    if (popcount(tmp.pieceBB[WK]) != 1 || popcount(tmp.pieceBB[BK]) != 1 ||
+        popcount(tmp.pieceBB[WP]) > 8 || popcount(tmp.pieceBB[BP]) > 8 ||
+        ((tmp.pieceBB[WP] | tmp.pieceBB[BP]) & (RANK_MASKS[0] | RANK_MASKS[7]))) return false;
+    tmp.side = turn == "w" ? WHITE : BLACK;
+    tmp.castleRights = 0;
+    if (castle != "-") for (char c : castle) {
+        int right = c == 'K' ? WK_SIDE : c == 'Q' ? WQ_SIDE : c == 'k' ? BK_SIDE : c == 'q' ? BQ_SIDE : 0;
+        if (!right || (tmp.castleRights & right)) return false;
+        tmp.castleRights |= right;
     }
-
-    b.epSquare = -1;
-    if (i < fen.length() && ++i < fen.length() && fen[i] != '-') {
-        int f = fen[i] - 'a';
-        int r = fen[++i] - '1';
-        b.epSquare = r * 8 + f;
+    if (((tmp.castleRights & (WK_SIDE | WQ_SIDE)) && tmp.mailbox[4] != WK) ||
+        ((tmp.castleRights & (BK_SIDE | BQ_SIDE)) && tmp.mailbox[60] != BK) ||
+        ((tmp.castleRights & WK_SIDE) && tmp.mailbox[7] != WR) ||
+        ((tmp.castleRights & WQ_SIDE) && tmp.mailbox[0] != WR) ||
+        ((tmp.castleRights & BK_SIDE) && tmp.mailbox[63] != BR) ||
+        ((tmp.castleRights & BQ_SIDE) && tmp.mailbox[56] != BR)) return false;
+    tmp.epSquare = -1;
+    if (ep != "-") {
+        if (ep.size()!=2 || ep[0]<'a' || ep[0]>'h' || ep[1] != (tmp.side == WHITE ? '6' : '3')) return false;
+        tmp.epSquare = (ep[1]-'1') * 8 + ep[0]-'a';
+        int cap = tmp.epSquare + (tmp.side == WHITE ? -8 : 8);
+        if (tmp.mailbox[tmp.epSquare] != EMPTY || tmp.mailbox[cap] != makePiece(1-tmp.side, PT_PAWN)) return false;
     }
-
-    // skip to the end of the en-passant field, then read the clocks
-    while (i < fen.length() && fen[i] != ' ') i++;
-    b.halfmoveClock = 0;
-    b.fullmoveNumber = 1;
-    if (i < fen.length()) {
-        istringstream rest(fen.substr(i));
-        int hm = 0, fm = 1;
-        if (rest >> hm) b.halfmoveClock = hm;
-        if (rest >> fm) b.fullmoveNumber = fm;
+    tmp.halfmoveClock = 0; tmp.fullmoveNumber = 1;
+    auto parseClock = [](const string& text, int minValue, int& out) {
+        if (text.empty() || text.size() > 7) return false;
+        int n = 0;
+        for (char c : text) { if (c < '0' || c > '9') return false; n = n*10 + (c-'0'); }
+        if (n < minValue || n > 1000000) return false;
+        out = n; return true;
+    };
+    if (input >> half) {
+        if (!parseClock(half, 0, tmp.halfmoveClock) || !(input >> full) || !parseClock(full, 1, tmp.fullmoveNumber) || (input >> extra)) return false;
     }
-
-    updateOccupancies(b);
-    b.hash = computeHash(b);
+    updateOccupancies(tmp);
+    if (popcount(tmp.colorBB[WHITE]) > 16 || popcount(tmp.colorBB[BLACK]) > 16 ||
+        isSquareAttacked(tmp, kingSquare(tmp, 1-tmp.side), tmp.side)) return false;
+    tmp.hash = computeHash(tmp);
+    b = tmp;
     NNUE::refresh(b);
+    return true;
 }
 
 std::thread searchThread;
 
 void searchThreadFunc(Board board, long long timeLimitMs) {
     SearchStats stats;
-    Move best = probeBook(board);
+    // Explicit search limits and searchmoves must not be bypassed by the book.
+    Move best = bypassBook ? NO_MOVE : probeBook(board);
     if (best.from != -1) {
         // Wait if pondering
         while (ponderFlag && !stopFlag) {
@@ -2355,7 +2450,13 @@ void uciLoop(string pending = "") {
         stringstream ss(line);
         string token;
         ss >> token;
-        
+        // Search uses the TT, histories, network and positionHistory globally.
+        // Stop it before any command that mutates these shared objects.
+        if ((token == "position" || token == "ucinewgame" || token == "setoption" || token == "go") && searchThread.joinable()) {
+            stopFlag = true;
+            ponderFlag = false;
+            searchThread.join();
+        }
         if (token == "uci") {
             cout << "id name Single-File C++ Chess Engine" << endl;
             cout << "id author You" << endl;
@@ -2364,7 +2465,7 @@ void uciLoop(string pending = "") {
 #endif
             cout << "option name UseNNUE type check default true" << endl;
             cout << "option name EvalFile type string default nnue_512.bin" << endl;
-            cout << "info string " << (NNUE::enabled ? "NNUE active" : "NNUE inactive: classical evaluation") << endl;
+            cout << "info string " << (NNUE::enabled ? "NNUE active: " + NNUE::loadedPath : "NNUE inactive: classical evaluation") << endl;
             cout << "uciok" << endl;
         } else if (token == "isready") {
             cout << "readyok" << endl;
@@ -2379,6 +2480,7 @@ void uciLoop(string pending = "") {
                 TT[i].age = 0;
             }
             positionHistory.clear();
+            positionHistory.push_back(board.hash);
         } else if (token == "setoption") {
             string w, name, value;
             ss >> w;                                           // "name"
@@ -2398,11 +2500,12 @@ void uciLoop(string pending = "") {
                 NNUE::useNNUE = (v == "true" || v == "1" || v == "on");
                 NNUE::updateEnabled();
                 NNUE::refresh(board);
-                for (auto& e : TT) e.eval = EVAL_NONE;   // cached evals belong to the previous evaluation function
+                for (auto& e : TT) e.key = 0;
+                memset(corrHist, 0, sizeof(corrHist));
                 cout << "info string NNUE " << (NNUE::enabled ? "active" : "inactive") << endl;
             } else if (name == "EvalFile") {
                 string err;
-                if (NNUE::load(value, err)) { NNUE::refresh(board); for (auto& e : TT) e.eval = EVAL_NONE; cout << "info string NNUE loaded from " << value << endl; }
+                if (NNUE::load(value, err)) { NNUE::refresh(board); for (auto& e : TT) e.key = 0; memset(corrHist, 0, sizeof(corrHist)); cout << "info string NNUE loaded from " << value << endl; }
                 else cout << "info string NNUE load failed: " << err << endl;
             }
             (void)value;
@@ -2420,8 +2523,8 @@ void uciLoop(string pending = "") {
                     if (f == "moves") { hasMoves = true; break; }
                     fen += f + " ";
                 }
-                parseFen(board, fen);
-            }
+                if (!parseFen(board, fen)) { cout << "info string invalid FEN" << endl; continue; }
+            } else { cout << "info string invalid position command" << endl; continue; }
             positionHistory.clear();
             positionHistory.push_back(board.hash);
             
@@ -2436,31 +2539,57 @@ void uciLoop(string pending = "") {
                         Undo u;
                         makeMove(board, m, u);
                         positionHistory.push_back(board.hash);
-                    }
+                    } else { cout << "info string invalid move " << moveToken << endl; break; }
                 }
             }
         } else if (token == "ponderhit") {
-            ponderFlag = false;
             searchStartTimeMs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
+            ponderFlag = false;
         } else if (token == "go") {
             long long wtime = 0, btime = 0, winc = 0, binc = 0, movetime = 0, movestogo = 0;
-            bool isPonder = false;
-            bool isInfinite = false;
-            string param;
-            while (ss >> param) {
-                if (param == "wtime") ss >> wtime;
-                else if (param == "btime") ss >> btime;
-                else if (param == "winc") ss >> winc;
-                else if (param == "binc") ss >> binc;
-                else if (param == "movetime") ss >> movetime;
-                else if (param == "movestogo") ss >> movestogo;
-                else if (param == "ponder") isPonder = true;
+            int requestedDepth = MAX_SEARCH_DEPTH;
+            nodeLimit = 0; rootSearchMoves.clear(); restrictRootMoves = false;
+            bool isPonder = false, isInfinite = false, hasClock = false, hasDepth = false, hasMoveTime = false;
+            vector<string> args; string param;
+            while (ss >> param) args.push_back(param);
+            auto isGoKeyword = [](const string& t) {
+                return t == "wtime" || t == "btime" || t == "winc" || t == "binc" || t == "movetime" ||
+                       t == "movestogo" || t == "depth" || t == "nodes" || t == "mate" ||
+                       t == "ponder" || t == "infinite" || t == "searchmoves";
+            };
+            vector<Move> legal;
+            for (size_t i=0; i<args.size(); ++i) {
+                param = args[i];
+                if (param == "ponder") isPonder = true;
                 else if (param == "infinite") isInfinite = true;
+                else if (param == "searchmoves") {
+                    restrictRootMoves = true; generateLegalMoves(board, legal);
+                    while (i+1 < args.size() && !isGoKeyword(args[i+1])) {
+                        Move m = NO_MOVE; ++i;
+                        if (parseUserMove(board, legal, args[i], m)) rootSearchMoves.push_back(m);
+                        else cout << "info string invalid searchmove " << args[i] << endl;
+                    }
+                } else if (i+1 < args.size() && (param == "wtime" || param == "btime" || param == "winc" ||
+                           param == "binc" || param == "movetime" || param == "movestogo" || param == "depth" || param == "nodes")) {
+                    long long v = 0;
+                    try { v = min(1000000000LL, max(0LL, stoll(args[++i]))); } catch (...) { v = 0; }
+                    if (param == "wtime") { wtime = v; hasClock = true; }
+                    else if (param == "btime") { btime = v; hasClock = true; }
+                    else if (param == "winc") winc = v;
+                    else if (param == "binc") binc = v;
+                    else if (param == "movetime") { movetime = v; hasMoveTime = true; }
+                    else if (param == "movestogo") movestogo = v;
+                    else if (param == "depth") { requestedDepth = (int)min((long long)MAX_SEARCH_DEPTH, max(1LL, v)); hasDepth = true; }
+                    else if (param == "nodes") nodeLimit = (uint64_t)max(1LL, v);
+                }
             }
+            searchMaxDepth = requestedDepth;
+            bypassBook = hasDepth || nodeLimit || restrictRootMoves;
+            nextHardLimitMs = 0; nextSoftScaling = false;
             long long timeLimit = 1000;
-            if (movetime > 0) {
-                timeLimit = movetime;
-            } else if (wtime > 0 || btime > 0) {
+            if (hasMoveTime) {
+                timeLimit = max(1LL, movetime);
+            } else if (hasClock) {
                 long long time_left = (board.side == WHITE) ? wtime : btime;
                 long long inc = (board.side == WHITE) ? winc : binc;
                 long long divisor = (movestogo > 0) ? min(movestogo, 40LL) + 1 : 20;
@@ -2475,13 +2604,12 @@ void uciLoop(string pending = "") {
                 nextHardLimitMs = (hard > timeLimit) ? hard : 0;
                 nextSoftScaling = true;
             } else {
-                timeLimit = 5000; // default 5 seconds if no time info
+                timeLimit = (hasDepth || nodeLimit || isInfinite || isPonder) ? 1000000000LL : 5000;
             }
-            if (movetime > 0) { nextHardLimitMs = 0; nextSoftScaling = false; }
+            if (hasMoveTime) { nextHardLimitMs = 0; nextSoftScaling = false; }
             
             stopFlag = false;
             ponderFlag = isPonder || isInfinite;
-            if (searchThread.joinable()) searchThread.join();
             searchThread = std::thread(searchThreadFunc, board, timeLimit);
         } else if (token == "stop") {
             stopFlag = true;
@@ -2494,7 +2622,8 @@ void uciLoop(string pending = "") {
             break;
         }
     }
-    // stdin closed without 'quit': let a running search finish instead of calling std::terminate
+    // On EOF, also stop an infinite/pondering search before joining its worker.
+    stopFlag = true;
     ponderFlag = false;
     if (searchThread.joinable()) searchThread.join();
 }
@@ -2642,7 +2771,8 @@ int nnueTestMain(int argc, char* argv[]) {
         if (tab == string::npos) continue;
         string fen = line.substr(0, tab);
         int expected = atoi(line.substr(tab + 1).c_str());
-        Board b; parseFen(b, fen);
+        Board b{};
+        if (!parseFen(b, fen)) { cout << "invalid FEN in test vector: " << fen << endl; return 1; }
         int got = NNUE::evaluate(b);
         int diff = got - expected;
         total++;
@@ -2776,7 +2906,7 @@ int nnueCheckMain(int argc, char* argv[]) {
         cout << (chkBad == 0 && perftOk ? "PASS  " : "FAIL  ") << t.name << ": leaf nodes " << leaf
              << (depth == 3 && t.expect ? (leaf == t.expect ? " (perft ok)" : " (PERFT MISMATCH, expected " + to_string(t.expect) + ")") : "")
              << ", checks " << chkNodes << ", null-move checks " << chkNull << ", mismatches " << chkBad << "\n";
-        if (chkBad) return 1;
+        if (chkBad || !perftOk) return 1;
     }
     cout << "RESULT: PASS (incremental accumulators identical to full recompute everywhere)" << endl;
     return 0;
@@ -2835,7 +2965,7 @@ int main(int argc, char* argv[]) {
     if (argc > 1 && string(argv[1]) == "nnuelazy") return nnueLazyMain(argc, argv);
 
     {   // try to load the default network (quietly); boards created afterwards pick it up
-        string msg; bool ok = NNUE::tryLoadDefault(msg);
+        string msg; bool ok = NNUE::tryLoadDefault(msg, argv[0]);
         cerr << msg << endl; (void)ok;
     }
 
