@@ -100,14 +100,16 @@ struct Board {
     uint64_t hash;
     // Lazy NNUE update: inside the search a move only RECORDS what changed (nnPend); the accumulators are
     // brought up to date the first time they are needed (flush). Moves that get pruned never pay for it.
-    struct NNPend { int sub1Pc = 0, sub1Sq = 0, sub2Pc = -1, sub2Sq = 0, addPc = 0, addSq = 0; int16_t (*save)[NN_H] = nullptr; bool valid = false; };
+    struct NNPend { int sub1Pc = 0, sub1Sq = 0, sub2Pc = -1, sub2Sq = 0, addPc = 0, addSq = 0; int16_t (*save)[NN_H] = nullptr; int64_t* savePsqt = nullptr; bool valid = false; };
     alignas(16) mutable int16_t nnAcc[2][NN_H];   // NNUE accumulators (valid only while NNUE::enabled)
+    mutable int64_t nnPsqt[2]{};             // v3 linear feature sums, in 1/256 cp
     mutable NNPend nnPend;
     bool nnLazy = false;                         // true only while searchRoot runs on this board
 };
 
 struct Undo {
     alignas(16) int16_t nnAcc[2][NN_H];   // saved NNUE accumulators (restored by unmakeMove instead of recomputing)
+    int64_t nnPsqt[2];
     int castleRights;
     int epSquare;
     int halfmoveClock;
@@ -310,12 +312,14 @@ bool hasLegalEnPassant(const Board& b) {
 //   ftB    : int16[512]
 //   outW   : int16[buckets*1024]       (per bucket: first 512 = side to move, last 512 = opponent)
 //   outB   : int32[buckets]
+//   v3 only: psqtW int32[768], each weight in 1/256 centipawns; v2 has an implicit zero path.
+//   The side-to-move score adds (sum(psqtW[us]) - sum(psqtW[them])) / 512, truncating toward zero.
 // Output bucket (only when the file has 8 buckets): clamp((number of pieces on the board - 2) / 4, 0, 7).
 // Feature index (per perspective): (piece is opponent's ? 384 : 0) + pieceType*64 + square,
 //   where for the Black perspective the square is flipped vertically (sq ^ 56).
 // Output is in centipawns from the SIDE TO MOVE's point of view.
 //
-// Incremental update: Board::nnAcc[perspective][256] always holds (bias + sum of the weight rows of
+// Incremental update: Board::nnAcc[perspective][512] always holds (bias + sum of the weight rows of
 // every piece on the board) while NNUE::enabled is true. clearPiece()/setPiece() add/subtract one
 // weight row per perspective, so every kind of move (capture, castling, en passant, promotion)
 // and every unmake is covered automatically. Null moves do not change the accumulators.
@@ -332,6 +336,7 @@ namespace NNUE {
     static_assert(sizeof(Net) == 2 * (INPUTS * HIDDEN + HIDDEN + MAX_BUCKETS * 2 * HIDDEN) + 4 * MAX_BUCKETS, "unexpected NNUE struct size (padding?)");
 
     static Net* net = nullptr;
+    static int32_t psqtW[INPUTS]{};
     static bool loaded = false;
     static string loadedPath;
     static int buckets = 1;         // output buckets in the loaded file (1 or 8)
@@ -347,18 +352,18 @@ namespace NNUE {
         uint32_t h[8];
         if (fread(h, sizeof(uint32_t), 8, f) != 8) { fclose(f); err = "file too short for header"; return false; }
         if (memcmp(&h[0], "NNUE", 4) != 0) { fclose(f); err = "bad magic (not an NNUE file)"; return false; }
-        if (h[1] != 2 || h[2] != (uint32_t)INPUTS || h[3] != (uint32_t)HIDDEN ||
+        if ((h[1] != 2 && h[1] != 3) || h[2] != (uint32_t)INPUTS || h[3] != (uint32_t)HIDDEN ||
             h[4] != (uint32_t)QA || h[5] != (uint32_t)QB || h[6] != (uint32_t)SCALE ||
             (h[7] != 1 && h[7] != (uint32_t)MAX_BUCKETS)) {
             fclose(f);
             err = "header mismatch: version=" + to_string(h[1]) + " inputs=" + to_string(h[2]) +
                   " hidden=" + to_string(h[3]) + " QA=" + to_string(h[4]) + " QB=" + to_string(h[5]) +
                   " scale=" + to_string(h[6]) + " buckets=" + to_string(h[7]) +
-                  "   (this engine needs version 2, hidden " + to_string(HIDDEN) + ", buckets 1 or 8)";
+                  "   (this engine needs version 2 or 3, hidden " + to_string(HIDDEN) + ", buckets 1 or 8)";
             return false;
         }
         const int nb = (int)h[7];
-        const long expected = 32 + 2L * INPUTS * HIDDEN + 2L * HIDDEN + 2L * nb * 2 * HIDDEN + 4L * nb;
+        const long expected = 32 + 2L * INPUTS * HIDDEN + 2L * HIDDEN + 2L * nb * 2 * HIDDEN + 4L * nb + (h[1] == 3 ? 4L * INPUTS : 0);
         if (size != expected) {
             fclose(f);
             err = "wrong file size: " + to_string(size) + " (expected " + to_string(expected) + ")";
@@ -370,8 +375,11 @@ namespace NNUE {
                && fread(n->ftB, 2, HIDDEN, f) == (size_t)HIDDEN
                && fread(n->outW, 2, (size_t)nb * 2 * HIDDEN, f) == (size_t)nb * 2 * HIDDEN
                && fread(n->outB, 4, nb, f) == (size_t)nb;
+        int32_t newPsqt[INPUTS]{};
+        if (ok && h[1] == 3) ok = fread(newPsqt, 4, INPUTS, f) == INPUTS;
         fclose(f);
         if (!ok) { delete n; err = "read error"; return false; }
+        memcpy(psqtW, newPsqt, sizeof(psqtW));
         if (net) delete net;
         net = n; buckets = nb; loaded = true; loadedPath = path;
         updateEnabled();
@@ -387,14 +395,18 @@ namespace NNUE {
     // Add / remove one piece in both accumulators (int16 is safe: |value| <= 32*255+bias << 32767).
     inline void addPiece(Board& b, int pc, int sq) {
         for (int p = 0; p < 2; p++) {
-            const int16_t* w = &net->ftW[featureIndex(pc, sq, p) * HIDDEN];
+            int idx = featureIndex(pc, sq, p);
+            b.nnPsqt[p] += psqtW[idx];
+            const int16_t* w = &net->ftW[idx * HIDDEN];
             int16_t* a = b.nnAcc[p];
             for (int i = 0; i < HIDDEN; i++) a[i] = (int16_t)(a[i] + w[i]);
         }
     }
     inline void subPiece(Board& b, int pc, int sq) {
         for (int p = 0; p < 2; p++) {
-            const int16_t* w = &net->ftW[featureIndex(pc, sq, p) * HIDDEN];
+            int idx = featureIndex(pc, sq, p);
+            b.nnPsqt[p] -= psqtW[idx];
+            const int16_t* w = &net->ftW[idx * HIDDEN];
             int16_t* a = b.nnAcc[p];
             for (int i = 0; i < HIDDEN; i++) a[i] = (int16_t)(a[i] - w[i]);
         }
@@ -404,6 +416,9 @@ namespace NNUE {
     // int16 wrap-around arithmetic gives exactly the same result as doing the steps one after another.
     inline void applyUpdate(const Board& b, int subPc1, int subSq1, int subPc2, int subSq2, int addPc, int addSq) {
         for (int p = 0; p < 2; p++) {
+            b.nnPsqt[p] -= psqtW[featureIndex(subPc1, subSq1, p)];
+            if (subPc2 >= 0) b.nnPsqt[p] -= psqtW[featureIndex(subPc2, subSq2, p)];
+            b.nnPsqt[p] += psqtW[featureIndex(addPc, addSq, p)];
             const int16_t* w1 = &net->ftW[featureIndex(subPc1, subSq1, p) * HIDDEN];
             const int16_t* wa = &net->ftW[featureIndex(addPc, addSq, p) * HIDDEN];
             int16_t* a = b.nnAcc[p];
@@ -441,6 +456,7 @@ namespace NNUE {
         Board::NNPend& q = b.nnPend;
         if (!q.valid) return;
         memcpy(q.save, b.nnAcc, sizeof(b.nnAcc));
+        memcpy(q.savePsqt, b.nnPsqt, sizeof(b.nnPsqt));
         applyUpdate(b, q.sub1Pc, q.sub1Sq, q.sub2Pc, q.sub2Sq, q.addPc, q.addSq);
         q.valid = false;
     }
@@ -449,6 +465,7 @@ namespace NNUE {
     void refresh(Board& b) {
         b.nnPend.valid = false;
         if (!enabled) return;
+        b.nnPsqt[0] = b.nnPsqt[1] = 0;
         for (int p = 0; p < 2; p++)
             for (int i = 0; i < HIDDEN; i++) b.nnAcc[p][i] = net->ftB[i];
         for (int sq = 0; sq < 64; sq++)
@@ -521,11 +538,17 @@ namespace NNUE {
     int evaluate(const Board& b) {
         int32_t acc[2][HIDDEN];
         fullAccumulators(b, acc);
-        return output<int32_t>(acc, b.side, bucketOf(b));
+        int64_t psqt[2]{};
+        for (int sq = 0; sq < 64; ++sq) if (b.mailbox[sq] != EMPTY)
+            for (int p = 0; p < 2; ++p) psqt[p] += psqtW[featureIndex(b.mailbox[sq], sq, p)];
+        return output<int32_t>(acc, b.side, bucketOf(b)) + (int)((psqt[b.side] - psqt[1-b.side]) / 512);
     }
 
     // Fast version: uses the incrementally maintained accumulators stored in the board.
-    inline int evaluateIncremental(const Board& b) { flush(b); return output<int16_t>(b.nnAcc, b.side, bucketOf(b)); }
+    inline int evaluateIncremental(const Board& b) {
+        flush(b);
+        return output<int16_t>(b.nnAcc, b.side, bucketOf(b)) + (int)((b.nnPsqt[b.side] - b.nnPsqt[1-b.side]) / 512);
+    }
 
     // Test helper: do the stored accumulators equal a full recompute?
     bool accumulatorsMatch(const Board& b) {
@@ -535,7 +558,10 @@ namespace NNUE {
         for (int p = 0; p < 2; p++)
             for (int i = 0; i < HIDDEN; i++)
                 if (acc[p][i] != b.nnAcc[p][i]) return false;
-        return true;
+        int64_t psqt[2]{};
+        for (int sq = 0; sq < 64; ++sq) if (b.mailbox[sq] != EMPTY)
+            for (int p = 0; p < 2; ++p) psqt[p] += psqtW[featureIndex(b.mailbox[sq], sq, p)];
+        return psqt[0] == b.nnPsqt[0] && psqt[1] == b.nnPsqt[1];
     }
 
     // Prefer a network shipped next to the executable. This prevents a GUI or
@@ -577,7 +603,7 @@ void makeMove(Board& b, const Move& m, Undo& u){
     int us = b.side;
     if (NNUE::enabled) {
         if (b.nnLazy) NNUE::flush(b);                             // lazy: the parent's pending update must be applied first
-        else memcpy(u.nnAcc, b.nnAcc, sizeof(u.nnAcc));           // eager: save the old accumulators now
+        else { memcpy(u.nnAcc, b.nnAcc, sizeof(u.nnAcc)); memcpy(u.nnPsqt, b.nnPsqt, sizeof(u.nnPsqt)); } // eager save
     }
     u.hashBefore = b.hash;
     u.castleRights = b.castleRights;
@@ -606,7 +632,7 @@ void makeMove(Board& b, const Move& m, Undo& u){
             q.sub1Pc = m.piece; q.sub1Sq = m.from;
             q.sub2Pc = (m.captured != EMPTY) ? (int)m.captured : -1; q.sub2Sq = capSq;
             q.addPc = finalPiece; q.addSq = m.to;
-            q.save = u.nnAcc; q.valid = true;
+            q.save = u.nnAcc; q.savePsqt = u.nnPsqt; q.valid = true;
         } else {
             NNUE::applyUpdate(b, m.piece, m.from, (m.captured != EMPTY) ? (int)m.captured : -1, capSq, finalPiece, m.to);
         }
@@ -672,7 +698,7 @@ void unmakeMove(Board& b, const Move& m, const Undo& u){
     b.hash = u.hashBefore;
     if (NNUE::enabled) {
         if (b.nnPend.valid) b.nnPend.valid = false;               // the move was never applied: accumulators are still the old ones
-        else memcpy(b.nnAcc, u.nnAcc, sizeof(b.nnAcc));           // it was applied: restore the saved copy
+        else { memcpy(b.nnAcc, u.nnAcc, sizeof(b.nnAcc)); memcpy(b.nnPsqt, u.nnPsqt, sizeof(b.nnPsqt)); }
     }
     updateOccupancies(b);
 }

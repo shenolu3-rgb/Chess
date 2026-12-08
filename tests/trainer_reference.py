@@ -47,19 +47,20 @@ def read_array(stream, kind, count):
 def load(path):
     with path.open("rb") as f:
         magic, ver, inputs, hidden, qa, qb, scale, buckets = struct.unpack("<4s7I", f.read(32))
-        if (magic, ver, inputs, hidden, qa, qb, scale) != (b"NNUE", 2, 768, 512, 255, 256, 400) or buckets not in (1, 8):
+        if magic != b"NNUE" or ver not in (2, 3) or (inputs, hidden, qa, qb, scale) != (768, 512, 255, 256, 400) or buckets not in (1, 8):
             raise ValueError("unsupported NNUE header")
         ft_w = read_array(f, "h", inputs * hidden)
         ft_b = read_array(f, "h", hidden)
         out_w = read_array(f, "h", buckets * 2 * hidden)
         out_b = read_array(f, "i", buckets)
+        psqt = read_array(f, "i", inputs) if ver == 3 else [0] * inputs
         if f.read(1):
             raise ValueError("trailing bytes in NNUE file")
-    return hidden, qa, qb, scale, buckets, ft_w, ft_b, out_w, out_b
+    return hidden, qa, qb, scale, buckets, ft_w, ft_b, out_w, out_b, psqt
 
 
 def eval_reference(fen, net):
-    hidden, qa, qb, scale, buckets, ft_w, ft_b, out_w, out_b = net
+    hidden, qa, qb, scale, buckets, ft_w, ft_b, out_w, out_b, psqt = net
     fields = fen.split()
     board = [0] * 64
     for rank, row in enumerate(reversed(fields[0].split("/"))):
@@ -76,11 +77,14 @@ def eval_reference(fen, net):
     other = flip_swap(stm)
     bucket = 0 if buckets == 1 else min(7, max(0, (sum(piece != 0 for piece in stm) - 2) // 4))
     total = int(out_b[bucket])
+    linear = 0
     for perspective, view in enumerate((stm, other)):
         acc = list(ft_b)
         for sq, piece in enumerate(view):
             if piece:
-                offset = ((piece - 1) * 64 + sq) * hidden
+                feature = (piece - 1) * 64 + sq
+                linear += (1 if perspective == 0 else -1) * psqt[feature]
+                offset = feature * hidden
                 for j in range(hidden):
                     acc[j] += ft_w[offset + j]
         for j, value in enumerate(acc):
@@ -88,7 +92,8 @@ def eval_reference(fen, net):
             total += value * value * out_w[bucket * 2 * hidden + perspective * hidden + j]
     # Python // rounds negatives down; the notebook and C++ truncate toward zero.
     numerator = total * scale
-    return (1 if numerator >= 0 else -1) * (abs(numerator) // (qa * qa * qb))
+    return ((1 if numerator >= 0 else -1) * (abs(numerator) // (qa * qa * qb))
+            + (1 if linear >= 0 else -1) * (abs(linear) // 512))
 
 
 def main():
