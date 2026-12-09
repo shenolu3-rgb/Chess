@@ -1,7 +1,7 @@
 # Chess
 
-A single-file C++17 chess engine with UCI, classical evaluation, and an optional
-512-neuron NNUE network.
+A single-file C++17 chess engine with UCI, classical evaluation, and NNUE
+support for both the original 512-neuron network and Renegade's network.
 
 ## Build and run
 
@@ -10,16 +10,43 @@ g++ -O3 -std=c++17 -pthread chess_engine_nnue512.cpp -o engine
 ./engine uci
 ```
 
-The engine first looks for `nnue_512.bin` beside its executable, then in the
-working directory. It reports the loaded path on stderr and in the UCI `uci`
+The engine searches beside the executable first, then in the working directory.
+Within each directory it tries `renegade-net-36.bin` first, then `nnue_512.bin`.
+Thus the included Renegade network is the default when the engine is built and
+run here. The engine reports the loaded path on stderr and in its UCI `uci`
 response. If no network can be loaded, it reports that it is using classical
-evaluation. To select a specific file, send e.g.:
+evaluation. To select the original or a v3 network without replacing any file:
 
 ```text
 uci
 setoption name EvalFile value /absolute/path/to/nnue_512.bin
 isready
 ```
+
+The original `nnue_512.bin` is unchanged, and the full trained candidate is
+preserved separately as `nnue_512_v3_full.bin`. To use the new network explicitly,
+set `EvalFile` to the absolute path of `renegade-net-36.bin`. Network switching
+clears the search hash. The Renegade adapter changes evaluation and its
+incremental accumulators, **not** the engine's move generator or search.
+
+### Renegade network details
+
+`renegade-net-36.bin` is from [Renegade v1.3.1](https://github.com/pkrisz99/Renegade/tree/v1.3.1),
+by Krisztián Peőcz, distributed under MIT; see `LICENSE-Renegade.txt`.
+SHA-256: `87cefa667e1cc99f181a8f7987e97de48c697fb51d13a9b80883275c38ec0a5c`.
+Its unheadered little-endian binary is identified by its exact size (34,460,864
+bytes); size alone cannot detect a same-size corrupt or unrelated file, so check
+the SHA-256 when downloading or copying it. Other Renegade network versions are
+not supported merely because they have the same size.
+
+The evaluator implements king-bucket features, mirroring, SCReLU and material
+scaling. Renegade's internal units are mapped using a **fixed experimental
+370 units = 100 cp** for this engine's search heuristics; unlike Renegade's
+move-dependent display normalization, this is independent of move number so
+cached evaluations remain valid. The engine applies its existing rule-50
+scaling once. This calibration and the effect on playing strength are not
+validated by a rating match. The network is much larger and can reduce nodes per
+second substantially; CPU, compiler flags and position matter.
 
 `UseNNUE` controls neural evaluation. `go` supports clocks, `movetime`, `depth`,
 `nodes`, `searchmoves`, `ponder`, and `infinite`. If a `book.bin` Polyglot book
@@ -44,9 +71,14 @@ python3 tests/uci_regression.py
 # Compare NNUE inference with an independent implementation of the trainer's formula
 python3 tests/trainer_reference.py ./engine
 
-# Existing NNUE and move-generation checks
-./engine nnuecheck
-./engine nnuelazy
+# Original NNUE and move-generation checks
+./engine nnuecheck nnue_512.bin
+./engine nnuelazy nnue_512.bin
+
+# Renegade reference vectors, incremental/lazy updates and network switching
+python3 tests/renegade_regression.py ./engine
+# More exhaustive depth-3 check (slower):
+./engine nnuecheck renegade-net-36.bin 3
 ```
 
 The trainer-reference test computes integer scores from the exported binary using

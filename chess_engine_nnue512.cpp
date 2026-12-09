@@ -1,5 +1,8 @@
 #include <type_traits>
 #include <random>
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 #ifdef __ARM_NEON
 #include <arm_neon.h>
 #endif
@@ -85,7 +88,7 @@ struct MoveList {
 // ============================================================================
 // Board
 // ============================================================================
-constexpr int NN_H = 512;   // NNUE hidden neurons per perspective (must match the trained net)
+constexpr int NN_H = 1600;  // largest supported accumulator; the original network still uses 512
 
 struct Board {
     Bitboard pieceBB[12];
@@ -305,8 +308,8 @@ bool hasLegalEnPassant(const Board& b) {
 }
 
 // ============================================================================
-// NNUE (768 -> 512x2 -> 1 with output buckets, SCReLU)
-// File layout of nnue_512.bin (little-endian):
+// NNUE adapters: original 512 v2/v3 and Renegade 1.3.1's 1600-neuron network.
+// File layout of the original nnue_512.bin (little-endian):
 //   header : "NNUE", version(=2), inputs, hidden, QA, QB, scale, buckets   (8 x 4 bytes = 32 bytes)
 //   ftW    : int16[768*512]            (input-major: row = feature, 512 values each)
 //   ftB    : int16[512]
@@ -325,7 +328,7 @@ bool hasLegalEnPassant(const Board& b) {
 // and every unmake is covered automatically. Null moves do not change the accumulators.
 // ============================================================================
 namespace NNUE {
-    static const int INPUTS = 768, HIDDEN = NN_H, QA = 255, QB = 256, SCALE = 400, MAX_BUCKETS = 8;
+    static const int INPUTS = 768, HIDDEN = 512, QA = 255, QB = 256, SCALE = 400, MAX_BUCKETS = 8;
 
     struct Net {
         int16_t ftW[INPUTS * HIDDEN];
@@ -335,6 +338,20 @@ namespace NNUE {
     };
     static_assert(sizeof(Net) == 2 * (INPUTS * HIDDEN + HIDDEN + MAX_BUCKETS * 2 * HIDDEN) + 4 * MAX_BUCKETS, "unexpected NNUE struct size (padding?)");
 
+    // Renegade 1.3.1 network format and feature indexing, derived from
+    // Renegade (c) 2022-2026 Krisztian Peocz, MIT; see LICENSE-Renegade.txt.
+    // Its raw binary has no header, so accept only the exact known file size.
+    static constexpr int RH = 1600, RB = 14;
+    static constexpr long R_SIZE = 34460864;
+    struct RenegadeNet {
+        int16_t ftW[RB * INPUTS * RH];
+        int16_t ftB[RH];
+        int16_t outW[8 * 2 * RH];
+        int16_t outB[8];
+    };
+    static RenegadeNet* renegade = nullptr;
+    static bool isRenegade = false;
+    static bool rSimdSafe = false;
     static Net* net = nullptr;
     static int32_t psqtW[INPUTS]{};
     static bool loaded = false;
@@ -349,6 +366,21 @@ namespace NNUE {
         FILE* f = fopen(path.c_str(), "rb");
         if (!f) { err = "cannot open file: " + path; return false; }
         fseek(f, 0, SEEK_END); long size = ftell(f); fseek(f, 0, SEEK_SET);
+        if (size == R_SIZE) {
+            RenegadeNet* n = new RenegadeNet;
+            bool ok = fread(n->ftW, sizeof(int16_t), RB * INPUTS * RH, f) == RB * INPUTS * RH
+                && fread(n->ftB, sizeof(int16_t), RH, f) == RH
+                && fread(n->outW, sizeof(int16_t), 8 * 2 * RH, f) == 8 * 2 * RH
+                && fread(n->outB, sizeof(int16_t), 8, f) == 8;
+            fclose(f);
+            if (!ok) { delete n; err = "truncated Renegade network"; return false; }
+            bool simdSafe = true;
+            for (int i=0; i<8*2*RH; ++i)
+                if (n->outW[i] < -128 || n->outW[i] > 128) { simdSafe = false; break; }
+            delete renegade; renegade = n; rSimdSafe = simdSafe;
+            isRenegade = true; loaded = true; loadedPath = path; updateEnabled();
+            return true;
+        }
         uint32_t h[8];
         if (fread(h, sizeof(uint32_t), 8, f) != 8) { fclose(f); err = "file too short for header"; return false; }
         if (memcmp(&h[0], "NNUE", 4) != 0) { fclose(f); err = "bad magic (not an NNUE file)"; return false; }
@@ -381,7 +413,7 @@ namespace NNUE {
         if (!ok) { delete n; err = "read error"; return false; }
         memcpy(psqtW, newPsqt, sizeof(psqtW));
         if (net) delete net;
-        net = n; buckets = nb; loaded = true; loadedPath = path;
+        net = n; buckets = nb; isRenegade = false; loaded = true; loadedPath = path;
         updateEnabled();
         return true;
     }
@@ -392,8 +424,118 @@ namespace NNUE {
         return rel * 384 + typeOf(pc) * 64 + s;
     }
 
+    static constexpr int bucketMap[32] = {
+         0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 10, 10, 11, 11,
+        10,10,11,11,12,12,13,13,12,12,13,13,12,12,13,13
+    };
+    inline int rBucket(int king, int p) {
+        int k = king ^ (p == BLACK ? 56 : 0);
+        int file = fileOf(k); if (file >= 4) file ^= 7;
+        return bucketMap[rankOf(k)*4 + file];
+    }
+    inline int rFeature(int pc, int sq, int p, int king) {
+        int mirror = fileOf(king) < 4 ? 0 : 7;
+        return (colorOf(pc) == p ? 0 : 384) + typeOf(pc)*64
+             + (sq ^ mirror ^ (p == BLACK ? 56 : 0));
+    }
+    inline const int16_t* rWeight(int pc, int sq, int p, int king) {
+        return renegade->ftW + ((size_t)rBucket(king,p)*INPUTS + rFeature(pc,sq,p,king))*RH;
+    }
+    inline void rRefreshSide(const Board& b, int p) {
+        int king = kingSquare(b,p);
+        memcpy(b.nnAcc[p], renegade->ftB, sizeof(renegade->ftB));
+        for (int sq=0; sq<64; ++sq) if (b.mailbox[sq] != EMPTY) {
+            const int16_t* w = rWeight(b.mailbox[sq],sq,p,king);
+            for (int i=0; i<RH; ++i) b.nnAcc[p][i] = (int16_t)(b.nnAcc[p][i] + w[i]);
+        }
+    }
+    inline void rPiece(Board& b, int pc, int sq, int sign) {
+        for (int p=0; p<2; ++p) {
+            const int16_t* w = rWeight(pc,sq,p,kingSquare(b,p));
+            for (int i=0; i<RH; ++i) b.nnAcc[p][i] = (int16_t)(b.nnAcc[p][i] + sign*w[i]);
+        }
+    }
+    inline void rUpdate(const Board& b, int subPc1, int subSq1, int subPc2, int subSq2, int addPc, int addSq) {
+        for (int p=0; p<2; ++p) {
+            int king = kingSquare(b,p);
+            if (subPc1 == makePiece(p,PT_KING) &&
+                (rBucket(subSq1,p) != rBucket(addSq,p) || (fileOf(subSq1)<4) != (fileOf(addSq)<4))) {
+                rRefreshSide(b,p);
+                continue;
+            }
+            const int16_t* w1 = rWeight(subPc1,subSq1,p,king);
+            const int16_t* wa = rWeight(addPc,addSq,p,king);
+            const int16_t* w2 = subPc2 < 0 ? nullptr : rWeight(subPc2,subSq2,p,king);
+            for (int i=0; i<RH; ++i)
+                b.nnAcc[p][i] = (int16_t)(b.nnAcc[p][i] - w1[i] - (w2 ? w2[i] : 0) + wa[i]);
+        }
+    }
+#ifdef __SSE2__
+    // Exact SCReLU dot product for output weights in [-128,128]. Each
+    // 32-bit lane is reduced every 64 chunks, before it can overflow.
+    inline int64_t rDotSSE2(const int16_t* a, const int16_t* w) {
+        const __m128i zero = _mm_setzero_si128(), qa = _mm_set1_epi16(QA);
+        __m128i sum = zero;
+        int64_t total = 0;
+        for (int i=0; i<RH; i+=8) {
+            __m128i x = _mm_loadu_si128((const __m128i*)(a+i));
+            x = _mm_min_epi16(_mm_max_epi16(x,zero),qa);
+            __m128i weight = _mm_loadu_si128((const __m128i*)(w+i));
+            sum = _mm_add_epi32(sum, _mm_madd_epi16(x, _mm_mullo_epi16(x,weight)));
+            if ((i/8)%64 == 63 || i+8 == RH) {
+                int32_t lanes[4]; _mm_storeu_si128((__m128i*)lanes,sum);
+                total += (int64_t)lanes[0]+lanes[1]+lanes[2]+lanes[3];
+                sum = zero;
+            }
+        }
+        return total;
+    }
+#endif
+    // Renegade emits internal units roughly 3.7x its reported cp. Use a fixed
+    // 370 units/100cp calibration so cached eval is independent of move number.
+    // Keep the engine's existing rule-50 scaling, rather than scaling twice.
+    template<class T> int rOutput(const Board& b, const T (*a)[NN_H]) {
+        int count = 0, phase = 0;
+        for (int sq=0; sq<64; ++sq) if (b.mailbox[sq] != EMPTY) {
+            ++count;
+            int t = typeOf(b.mailbox[sq]);
+            phase += t==PT_KNIGHT || t==PT_BISHOP ? 1 : t==PT_ROOK ? 2 : t==PT_QUEEN ? 4 : 0;
+        }
+        int bucket = max(0,min(7,(count-2)/4));
+        const int16_t* w = renegade->outW + (size_t)bucket*2*RH;
+        int64_t sum = 0;
+#ifdef __SSE2__
+        if constexpr (std::is_same<T,int16_t>::value) {
+            if (rSimdSafe)
+                sum = rDotSSE2(a[b.side],w) + rDotSSE2(a[1-b.side],w+RH);
+            else
+#endif
+            for (int p=0; p<2; ++p) {
+                int side = p==0 ? b.side : 1-b.side;
+                for (int i=0; i<RH; ++i) {
+                    int c=max(0,min(QA,(int)a[side][i]));
+                    sum += (int64_t)c*c*w[p*RH+i];
+                }
+            }
+#ifdef __SSE2__
+        } else {
+            for (int p=0; p<2; ++p) {
+                int side = p==0 ? b.side : 1-b.side;
+                for (int i=0; i<RH; ++i) {
+                    int c=max(0,min(QA,(int)a[side][i]));
+                    sum += (int64_t)c*c*w[p*RH+i];
+                }
+            }
+        }
+#endif
+        int64_t raw = ((sum / QA + renegade->outB[bucket]) * SCALE) / (QA * 64);
+        raw = raw * (52 + min(24,phase)) / 64;
+        return (int)(raw * 100 / 370);
+    }
+
     // Add / remove one piece in both accumulators (int16 is safe: |value| <= 32*255+bias << 32767).
     inline void addPiece(Board& b, int pc, int sq) {
+        if (isRenegade) { rPiece(b,pc,sq,1); return; }
         for (int p = 0; p < 2; p++) {
             int idx = featureIndex(pc, sq, p);
             b.nnPsqt[p] += psqtW[idx];
@@ -403,6 +545,7 @@ namespace NNUE {
         }
     }
     inline void subPiece(Board& b, int pc, int sq) {
+        if (isRenegade) { rPiece(b,pc,sq,-1); return; }
         for (int p = 0; p < 2; p++) {
             int idx = featureIndex(pc, sq, p);
             b.nnPsqt[p] -= psqtW[idx];
@@ -415,6 +558,7 @@ namespace NNUE {
     // One pass per perspective: acc = acc - w(sub1) [- w(sub2)] + w(add).   (subPc2 < 0 means "no second removal")
     // int16 wrap-around arithmetic gives exactly the same result as doing the steps one after another.
     inline void applyUpdate(const Board& b, int subPc1, int subSq1, int subPc2, int subSq2, int addPc, int addSq) {
+        if (isRenegade) { rUpdate(b,subPc1,subSq1,subPc2,subSq2,addPc,addSq); return; }
         for (int p = 0; p < 2; p++) {
             b.nnPsqt[p] -= psqtW[featureIndex(subPc1, subSq1, p)];
             if (subPc2 >= 0) b.nnPsqt[p] -= psqtW[featureIndex(subPc2, subSq2, p)];
@@ -466,6 +610,7 @@ namespace NNUE {
         b.nnPend.valid = false;
         if (!enabled) return;
         b.nnPsqt[0] = b.nnPsqt[1] = 0;
+        if (isRenegade) { rRefreshSide(b,WHITE); rRefreshSide(b,BLACK); return; }
         for (int p = 0; p < 2; p++)
             for (int i = 0; i < HIDDEN; i++) b.nnAcc[p][i] = net->ftB[i];
         for (int sq = 0; sq < 64; sq++)
@@ -500,7 +645,7 @@ namespace NNUE {
 
     // accumulators -> centipawns (side to move first, SCReLU, integer math identical to the trainer)
     template <typename T>
-    inline int output(const T (*acc)[HIDDEN], int us, int bucket) {
+    inline int output(const T (*acc)[NN_H], int us, int bucket) {
         const int them = 1 - us;
         const int16_t* ow = net->outW + (size_t)bucket * 2 * HIDDEN;
         int64_t sum = 0;
@@ -523,7 +668,7 @@ namespace NNUE {
     }
 
     // Reference version: rebuild everything from the mailbox (slow). Used by the tests.
-    static void fullAccumulators(const Board& b, int32_t acc[2][HIDDEN]) {
+    static void fullAccumulators(const Board& b, int32_t acc[2][NN_H]) {
         for (int p = 0; p < 2; p++)
             for (int i = 0; i < HIDDEN; i++) acc[p][i] = net->ftB[i];
         for (int sq = 0; sq < 64; sq++) {
@@ -536,7 +681,21 @@ namespace NNUE {
         }
     }
     int evaluate(const Board& b) {
-        int32_t acc[2][HIDDEN];
+        if (isRenegade) {
+            int32_t acc[2][NN_H];
+            for (int p=0; p<2; ++p) {
+                int king=kingSquare(b,p);
+                for (int i=0; i<RH; ++i) acc[p][i]=renegade->ftB[i];
+                for (int sq=0; sq<64; ++sq) if (b.mailbox[sq]!=EMPTY) {
+                    const int16_t* w=rWeight(b.mailbox[sq],sq,p,king);
+                    for (int i=0; i<RH; ++i) acc[p][i]+=w[i];
+                }
+                // The original evaluator stores its accumulator in int16 lanes.
+                for (int i=0; i<RH; ++i) acc[p][i]=(int16_t)acc[p][i];
+            }
+            return rOutput(b,acc);
+        }
+        int32_t acc[2][NN_H];
         fullAccumulators(b, acc);
         int64_t psqt[2]{};
         for (int sq = 0; sq < 64; ++sq) if (b.mailbox[sq] != EMPTY)
@@ -547,13 +706,27 @@ namespace NNUE {
     // Fast version: uses the incrementally maintained accumulators stored in the board.
     inline int evaluateIncremental(const Board& b) {
         flush(b);
+        if (isRenegade) return rOutput(b,b.nnAcc);
         return output<int16_t>(b.nnAcc, b.side, bucketOf(b)) + (int)((b.nnPsqt[b.side] - b.nnPsqt[1-b.side]) / 512);
     }
 
     // Test helper: do the stored accumulators equal a full recompute?
     bool accumulatorsMatch(const Board& b) {
         flush(b);
-        int32_t acc[2][HIDDEN];
+        if (isRenegade) {
+            for (int p=0; p<2; ++p) {
+                int32_t tmp[RH];
+                int king=kingSquare(b,p);
+                for (int i=0; i<RH; ++i) tmp[i]=renegade->ftB[i];
+                for (int sq=0; sq<64; ++sq) if (b.mailbox[sq]!=EMPTY) {
+                    const int16_t* w=rWeight(b.mailbox[sq],sq,p,king);
+                    for (int i=0; i<RH; ++i) tmp[i]+=w[i];
+                }
+                for (int i=0; i<RH; ++i) if ((int16_t)tmp[i]!=b.nnAcc[p][i]) return false;
+            }
+            return true;
+        }
+        int32_t acc[2][NN_H];
         fullAccumulators(b, acc);
         for (int p = 0; p < 2; p++)
             for (int i = 0; i < HIDDEN; i++)
@@ -575,11 +748,11 @@ namespace NNUE {
 #endif
         size_t slash = executable.find_last_of("/\\");
         string err;
-        if (slash != string::npos) {
-            string candidate = executable.substr(0, slash+1) + "nnue_512.bin";
+        string dir = slash == string::npos ? "" : executable.substr(0, slash+1);
+        // Prefer the requested Renegade net, while retaining the original as fallback.
+        for (const string& candidate : {dir + "renegade-net-36.bin", dir + "nnue_512.bin",
+                                        string("renegade-net-36.bin"), string("nnue_512.bin")})
             if (load(candidate, err)) { msg = "NNUE loaded from " + candidate; return true; }
-        }
-        if (load("nnue_512.bin", err)) { msg = "NNUE loaded from nnue_512.bin"; return true; }
         msg = "NNUE not loaded (" + err + "); using classical evaluation";
         return false;
     }
