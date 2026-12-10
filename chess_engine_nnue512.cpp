@@ -1,6 +1,8 @@
 #include <type_traits>
 #include <random>
-#ifdef __SSE2__
+#ifdef __AVX2__
+#include <immintrin.h>
+#elif defined(__SSE2__)
 #include <emmintrin.h>
 #endif
 #ifdef __ARM_NEON
@@ -17,6 +19,8 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#include <new>
+#include <stdexcept>
 #include <algorithm>
 #include <chrono>
 #include <random>
@@ -470,6 +474,28 @@ namespace NNUE {
                 b.nnAcc[p][i] = (int16_t)(b.nnAcc[p][i] - w1[i] - (w2 ? w2[i] : 0) + wa[i]);
         }
     }
+#if defined(__AVX2__)
+    // Exact SCReLU dot product for output weights in [-128,128]. The AVX2
+    // path handles twice as many neurons per iteration as SSE2; reduce each
+    // 32-bit lane every 64 chunks to keep the accumulator in range.
+    inline int64_t rDotAVX2(const int16_t* a, const int16_t* w) {
+        const __m256i zero = _mm256_setzero_si256(), qa = _mm256_set1_epi16(QA);
+        __m256i sum = zero;
+        int64_t total = 0;
+        for (int i=0; i<RH; i+=16) {
+            __m256i x = _mm256_loadu_si256((const __m256i*)(a+i));
+            x = _mm256_min_epi16(_mm256_max_epi16(x,zero),qa);
+            __m256i weight = _mm256_loadu_si256((const __m256i*)(w+i));
+            sum = _mm256_add_epi32(sum, _mm256_madd_epi16(x, _mm256_mullo_epi16(x,weight)));
+            if ((i/16)%64 == 63 || i+16 == RH) {
+                int32_t lanes[8]; _mm256_storeu_si256((__m256i*)lanes,sum);
+                for (int lane=0; lane<8; ++lane) total += lanes[lane];
+                sum = zero;
+            }
+        }
+        return total;
+    }
+#endif
 #ifdef __SSE2__
     // Exact SCReLU dot product for output weights in [-128,128]. Each
     // 32-bit lane is reduced every 64 chunks, before it can overflow.
@@ -504,20 +530,23 @@ namespace NNUE {
         int bucket = max(0,min(7,(count-2)/4));
         const int16_t* w = renegade->outW + (size_t)bucket*2*RH;
         int64_t sum = 0;
-#ifdef __SSE2__
+#if defined(__AVX2__) || defined(__SSE2__)
         if constexpr (std::is_same<T,int16_t>::value) {
-            if (rSimdSafe)
+            if (rSimdSafe) {
+#ifdef __AVX2__
+                sum = rDotAVX2(a[b.side],w) + rDotAVX2(a[1-b.side],w+RH);
+#else
                 sum = rDotSSE2(a[b.side],w) + rDotSSE2(a[1-b.side],w+RH);
-            else
 #endif
-            for (int p=0; p<2; ++p) {
-                int side = p==0 ? b.side : 1-b.side;
-                for (int i=0; i<RH; ++i) {
-                    int c=max(0,min(QA,(int)a[side][i]));
-                    sum += (int64_t)c*c*w[p*RH+i];
+            } else {
+                for (int p=0; p<2; ++p) {
+                    int side = p==0 ? b.side : 1-b.side;
+                    for (int i=0; i<RH; ++i) {
+                        int c=max(0,min(QA,(int)a[side][i]));
+                        sum += (int64_t)c*c*w[p*RH+i];
+                    }
                 }
             }
-#ifdef __SSE2__
         } else {
             for (int p=0; p<2; ++p) {
                 int side = p==0 ? b.side : 1-b.side;
@@ -1448,9 +1477,38 @@ struct TTEntry {
 };
 const int EVAL_NONE = 32767;
 
-const size_t TT_SIZE = 1ULL<<22;   // ~96 MB (was 1<<20): far fewer TT collisions/overwrites
+const int DEFAULT_HASH_MB = 96;
+size_t TT_SIZE = 1ULL<<22;   // 96 MiB by default; UCI Hash can resize this table.
 vector<TTEntry> TT(TT_SIZE);
 uint16_t searchAge = 0;
+
+// Keep the table a power of two for fast masked indexing. Round down to the
+// largest table that fits the requested MiB, preserving the current table if
+// allocation fails.
+bool resizeTTMB(int requestedMB, size_t& effectiveMB) {
+    if (requestedMB < 1 || requestedMB > 1024) return false;
+    const size_t requestedBytes = (size_t)requestedMB * 1024 * 1024;
+    size_t entries = 1;
+    while (entries <= requestedBytes / sizeof(TTEntry) / 2) entries <<= 1;
+    if (entries == TT_SIZE) {
+        for (auto& entry : TT) { entry.key = 0; entry.age = 0; }
+        searchAge = 0;
+        effectiveMB = (TT_SIZE * sizeof(TTEntry) + 1024 * 1024 - 1) / (1024 * 1024);
+        return true;
+    }
+    try {
+        vector<TTEntry> replacement(entries);
+        TT.swap(replacement);
+        TT_SIZE = entries;
+        searchAge = 0;
+        effectiveMB = (TT_SIZE * sizeof(TTEntry) + 1024 * 1024 - 1) / (1024 * 1024);
+        return true;
+    } catch (const std::bad_alloc&) {
+        return false;
+    } catch (const std::length_error&) {
+        return false;
+    }
+}
 
 // TT scores depend on the rule-50 clock, whereas repetition hashes must not.
 inline uint64_t ttKey(const Board& b) { return b.hash ^ zRule50[min(100, max(0, b.halfmoveClock))]; }
@@ -2662,6 +2720,7 @@ void uciLoop(string pending = "") {
 #ifdef USE_SYZYGY
             cout << "option name SyzygyPath type string default <empty>" << endl;
 #endif
+            cout << "option name Hash type spin default " << DEFAULT_HASH_MB << " min 1 max 1024" << endl;
             cout << "option name UseNNUE type check default true" << endl;
             cout << "option name EvalFile type string default nnue_512.bin" << endl;
             cout << "info string " << (NNUE::enabled ? "NNUE active: " + NNUE::loadedPath : "NNUE inactive: classical evaluation") << endl;
@@ -2694,7 +2753,20 @@ void uciLoop(string pending = "") {
                 cout << "info string Syzygy tablebases: " << tbLargest << "-man" << endl;
             }
 #endif
-            if (name == "UseNNUE") {
+            if (name == "Hash") {
+                istringstream parser(value);
+                long long requestedMB = 0;
+                char extra = 0;
+                if (!(parser >> requestedMB) || (parser >> extra) || requestedMB < 1 || requestedMB > 1024) {
+                    cout << "info string invalid Hash value (expected 1..1024 MiB)" << endl;
+                } else {
+                    size_t effectiveMB = 0;
+                    if (resizeTTMB((int)requestedMB, effectiveMB))
+                        cout << "info string Hash set to " << effectiveMB << " MiB" << endl;
+                    else
+                        cout << "info string Hash resize failed; previous table retained" << endl;
+                }
+            } else if (name == "UseNNUE") {
                 string v = value; for (auto& ch : v) ch = tolower(ch);
                 NNUE::useNNUE = (v == "true" || v == "1" || v == "on");
                 NNUE::updateEnabled();

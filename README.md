@@ -6,9 +6,18 @@ support for both the original 512-neuron network and Renegade's network.
 ## Build and run
 
 ```sh
-g++ -O3 -std=c++17 -pthread chess_engine_nnue512.cpp -o engine
+g++ -O3 -march=native -std=c++17 -pthread chess_engine_nnue512.cpp -o engine
 ./engine uci
 ```
+
+Compile on the machine where the engine will run: `-march=native` enables
+CPU-specific instructions, including the AVX2 NNUE kernel when supported, but
+the resulting binary may not run on older or different processors. For a
+portable binary, remove `-march=native`; the engine retains its SSE2 and scalar
+fallbacks. On the development host, the AVX2-enabled native build searched the
+same 1,108,103 nodes about 19% faster on average than a native build with AVX2
+disabled, over five paired depth-11 runs. This is a benchmark speed result, not
+an Elo result.
 
 The engine searches beside the executable first, then in the working directory.
 Within each directory it tries `renegade-net-36.bin` first, then `nnue_512.bin`.
@@ -48,7 +57,10 @@ scaling once. This calibration and the effect on playing strength are not
 validated by a rating match. The network is much larger and can reduce nodes per
 second substantially; CPU, compiler flags and position matter.
 
-`UseNNUE` controls neural evaluation. `go` supports clocks, `movetime`, `depth`,
+`UseNNUE` controls neural evaluation. UCI `Hash` configures the transposition
+table from 1 to 1024 MiB (default 96 MiB); resizing clears old search entries.
+The table uses a power-of-two entry count, so the allocated amount is rounded
+down to fit the requested size. `go` supports clocks, `movetime`, `depth`,
 `nodes`, `searchmoves`, `ponder`, and `infinite`. If a `book.bin` Polyglot book
 is present in the working directory, ordinary searches can play book moves;
 explicit depth/node limits and `searchmoves` bypass the book.

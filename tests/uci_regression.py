@@ -76,6 +76,25 @@ class UCITests(unittest.TestCase):
         self.engine.send(go)
         return self.engine.until("bestmove")
 
+    def test_hash_option_resizes_and_validates(self):
+        # The advertised option and active table size should agree; setting it
+        # clears old entries before searching with the resized table.
+        self.engine.send("uci")
+        hello = self.engine.until("uciok")
+        self.assertTrue(any(x == "option name Hash type spin default 96 min 1 max 1024" for x in hello), hello)
+        self.engine.send("setoption name Hash value 1")
+        self.assertIn("Hash set to 1 MiB", self.engine.until("info string")[-1])
+        self.engine.send("uci")
+        hello = self.engine.until("uciok")
+        self.assertTrue(any(x == "option name Hash type spin default 96 min 1 max 1024" for x in hello), hello)
+        self.engine.send("setoption name Hash value 0")
+        self.assertIn("invalid Hash value", self.engine.until("info string")[-1])
+        self.engine.send("setoption name Hash value 1025")
+        self.assertIn("invalid Hash value", self.engine.until("info string")[-1])
+        lines = self.search("position startpos", "go depth 3")
+        self.assertTrue(any(x.startswith("info depth 3 ") for x in lines), lines)
+        self.assertNotEqual(lines[-1], "bestmove 0000")
+
     def test_depth_and_searchmoves(self):
         lines = self.search("position startpos", "go searchmoves e2e4 depth 3")
         self.assertEqual(lines[-1], "bestmove e2e4")
